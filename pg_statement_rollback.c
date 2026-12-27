@@ -470,6 +470,27 @@ slr_ProcessUtility(SLR_PROCESSUTILITY_PROTO)
 	}
 	PG_END_TRY();
 
+	/*
+	 * A utility command run by a function is not followed by a savepoint,
+	 * but what it has done must not be undone when a later statement fails
+	 * and the client rolls back to the automatic savepoint.  Ask for a
+	 * savepoint at the end of the calling statement, as slr_ExecutorStart()
+	 * does for a nested write.  The commands are the ones that get a
+	 * savepoint when they are run at top level.
+	 */
+	if (slr_enabled && slr_nest_executor_level > 0 &&
+#if PG_VERSION_NUM >= 90500
+		!IN_PARALLEL_WORKER &&
+#endif
+		!IsA(parsetree, TransactionStmt) &&
+		!IsA(parsetree, FetchStmt) &&
+		!IsA(parsetree, ClosePortalStmt) &&
+		!IsA(parsetree, PlannedStmt))
+	{
+		elog(DEBUG1, "RSL: ProcessUtility enable slr_defered_save_resowner.");
+		slr_defered_save_resowner = true;
+	}
+
 	/* SPI calls are internal */
 	if (dest->mydest == DestSPI
 #if PG_VERSION_NUM >= 90500
