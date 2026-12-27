@@ -999,7 +999,14 @@ slr_is_write_query(QueryDesc *queryDesc)
 		if ((rte->requiredPerms & (~ACL_SELECT)) == 0)
 			continue;
 #else
-		if (rte->perminfoindex != 0)
+		/*
+		 * An entry without permission information is not a write by itself.
+		 * This is the case of the children of an inheritance or partition
+		 * parent, the permissions are checked on the parent only.
+		 */
+		if (rte->perminfoindex == 0)
+			continue;
+		else
 		{
 			RTEPermissionInfo *perminfo = localGetRTEPermissionInfo(queryDesc->estate->es_rteperminfos, rte);
 			if ((perminfo->requiredPerms & (~ACL_SELECT)) == 0)
