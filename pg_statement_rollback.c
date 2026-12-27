@@ -140,6 +140,29 @@ static ResourceOwner newresowner = NULL;
 static MemoryContext slrPortalContext = NULL;
 
 /*
+ * Resource owner and portal memory context saved by slr_ExecutorStart() for a
+ * top level query, until slr_ExecutorEnd() of the same query uses them.  There
+ * can be several at the same time: the query of a suspended portal ends when
+ * the portal is closed, after other statements have started and ended.  Each
+ * entry lives in the memory context of its query and removes itself from the
+ * list when this context goes away.
+ */
+typedef struct SlrSavedOwner
+{
+	QueryDesc	   *queryDesc;
+	ResourceOwner	resowner;
+	MemoryContext	portalContext;
+	struct SlrSavedOwner *next;
+	MemoryContextCallback cb;
+} SlrSavedOwner;
+
+static SlrSavedOwner *slr_saved_owners = NULL;
+
+static void slr_save_query_resowner(QueryDesc *queryDesc);
+static SlrSavedOwner *slr_find_saved_owner(QueryDesc *queryDesc);
+static void slr_forget_saved_owner(void *arg);
+
+/*
  * Module load callback
  */
 void
@@ -595,7 +618,7 @@ slr_ExecutorStart(QueryDesc *queryDesc, int eflags)
 		* save the resowner, all caches are associated to it, it'll be
 		* restored just after we define the SAVEPOINT
 		*/
-		slr_save_resowner();
+		slr_save_query_resowner(queryDesc);
 	}
 
 	/*
@@ -713,41 +736,27 @@ slr_ExecutorEnd(QueryDesc *queryDesc)
 			 )
 		)
 	{
-		/* Release an automatic SAVEPOINT if there's one */
-		slr_release_savepoint();
-		/* And create a new one */
-		slr_add_savepoint();
+		SlrSavedOwner *saved = slr_find_saved_owner(queryDesc);
+
+		/*
+		 * Use what slr_ExecutorStart() saved for this query.  There is
+		 * nothing saved when the conditions were not met at that time, for
+		 * example when the extension has been enabled by the query itself:
+		 * no savepoint is created then.  Neither when the transaction is
+		 * over, a portal can be dropped by COMMIT or ROLLBACK.
+		 */
+		if (saved != NULL && slr_xact_opened)
+		{
+			oldresowner = saved->resowner;
+			slrPortalContext = saved->portalContext;
+
+			/* Release an automatic SAVEPOINT if there's one */
+			slr_release_savepoint();
+			/* And create a new one */
+			slr_add_savepoint();
+		}
 
 		slr_defered_save_resowner = false;
-	}
-	else if (
-#if PG_VERSION_NUM >= 90500
-		!IN_PARALLEL_WORKER &&
-#endif
-		slr_nest_executor_level == 0 && oldresowner != NULL)
-	{
-		/*
-		 * slr_ExecutorStart() saved the resource owner and portal context
-		 * for every top-level statement, but the branch above only consumes
-		 * them (through slr_add_savepoint()) for statements that actually
-		 * get an automatic savepoint -- with the default
-		 * pg_statement_rollback.enable_writeonly = on, that means write
-		 * statements only.  For a read-only statement (plain SELECT) the
-		 * saved values would otherwise be orphaned here and the next call
-		 * to slr_save_resowner() -- e.g. from the next DML, or from
-		 * ProcessUtility for a client SAVEPOINT -- would trip
-		 * Assert(oldresowner == NULL) on a --enable-cassert build and
-		 * abort the backend.  A stale slrPortalContext is also dangerous
-		 * on any build, since it points at this statement's portal
-		 * context, which is destroyed once the portal is dropped.
-		 *
-		 * Nothing was modified: slr_save_resowner() only reads
-		 * CurrentResourceOwner and PortalContext, so discarding the
-		 * stashed values is all that is needed.
-		 */
-		elog(DEBUG1, "RSL: ExecutorEnd discarding unused saved resource owner (read-only statement).");
-		oldresowner = NULL;
-		slrPortalContext = NULL;
 	}
 
 	if (prev_ExecutorEnd)
@@ -772,6 +781,72 @@ slr_restore_resowner(void)
 
 		elog(DEBUG1, "RSL: restoring Resource owner.");
 		slr_log("SAVEPOINT");
+	}
+}
+
+/*
+ * Save the current resowner and portal memory context for a top level query,
+ * slr_ExecutorEnd() will give them to slr_add_savepoint().
+ */
+static void
+slr_save_query_resowner(QueryDesc *queryDesc)
+{
+	MemoryContext	cxt;
+	SlrSavedOwner  *saved;
+
+	Assert(slr_nest_executor_level == 0);
+
+	if (!slr_enabled || !slr_xact_opened || queryDesc->estate == NULL)
+		return;
+
+	cxt = queryDesc->estate->es_query_cxt;
+
+	saved = MemoryContextAlloc(cxt, sizeof(SlrSavedOwner));
+	saved->queryDesc = queryDesc;
+	saved->resowner = CurrentResourceOwner;
+	saved->portalContext = PortalContext;
+	saved->next = slr_saved_owners;
+	slr_saved_owners = saved;
+
+	saved->cb.arg = saved;
+	saved->cb.func = slr_forget_saved_owner;
+	MemoryContextRegisterResetCallback(cxt, &saved->cb);
+
+	elog(DEBUG1, "RSL: Saving the Resource owner.");
+}
+
+static SlrSavedOwner *
+slr_find_saved_owner(QueryDesc *queryDesc)
+{
+	SlrSavedOwner *saved;
+
+	for (saved = slr_saved_owners; saved != NULL; saved = saved->next)
+	{
+		if (saved->queryDesc == queryDesc)
+			return saved;
+	}
+
+	return NULL;
+}
+
+/*
+ * Memory context callback: the query is gone, at ExecutorEnd or because its
+ * portal has been dropped after an error.
+ */
+static void
+slr_forget_saved_owner(void *arg)
+{
+	SlrSavedOwner **prev = &slr_saved_owners;
+	SlrSavedOwner *saved;
+
+	for (saved = slr_saved_owners; saved != NULL; saved = saved->next)
+	{
+		if (saved == (SlrSavedOwner *) arg)
+		{
+			*prev = saved->next;
+			break;
+		}
+		prev = &saved->next;
 	}
 }
 
