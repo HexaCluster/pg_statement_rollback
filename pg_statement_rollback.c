@@ -272,6 +272,7 @@ slr_ProcessUtility(SLR_PROCESSUTILITY_PROTO)
 #endif
 	bool release_add_savepoint = false;
 	bool add_savepoint = false;
+	bool rollback_to_client = false;
 
 	/*
 	 * Generic detection of dumps (and, more generally, of read-only work)
@@ -371,6 +372,7 @@ slr_ProcessUtility(SLR_PROCESSUTILITY_PROTO)
 				slr_pending = false;
 				break;
 			case TRANS_STMT_SAVEPOINT:
+			case TRANS_STMT_ROLLBACK_TO:
 				/* At this point, previous command (either DML or utility) will
 				* have opened a SAVEPOINT (if a transaction is opened,
 				* otherwise client's SAVEPOINT order will fail anyway).
@@ -392,6 +394,11 @@ slr_ProcessUtility(SLR_PROCESSUTILITY_PROTO)
 				*
 				* We will not issue the SAVEPOINT if the client is using the
 				* same SAVEPOINT name as our automatic SAVEPOINT/
+				*
+				* ROLLBACK TO a savepoint of the client is noted here too,
+				* see below after the execution of the command.  Nothing has
+				* to be done when the target is the automatic savepoint,
+				* ROLLBACK TO keeps it.
 				*/
 #if PG_VERSION_NUM >= 110000
 				name = pstrdup(stmt->savepoint_name);
@@ -406,13 +413,15 @@ slr_ProcessUtility(SLR_PROCESSUTILITY_PROTO)
 #endif
 				if (slr_enabled && name != NULL &&
 						strcmp(name, slr_savepoint_name) != 0)
-					add_savepoint = true;
+				{
+					if (stmt->kind == TRANS_STMT_SAVEPOINT)
+						add_savepoint = true;
+					else
+						rollback_to_client = true;
+				}
 				break;
 			case TRANS_STMT_RELEASE:
 				/* do nothing on RELEASE SAVEPOINT call */
-				break;
-			case TRANS_STMT_ROLLBACK_TO:
-				/* explicit SAVEPOINT handling, do nothing */
 				break;
 			default:
 				elog(ERROR, "RSL: Unexpected transaction kind %d.", stmt->kind);
@@ -469,6 +478,18 @@ slr_ProcessUtility(SLR_PROCESSUTILITY_PROTO)
 		PG_RE_THROW();
 	}
 	PG_END_TRY();
+
+	/*
+	 * ROLLBACK TO a savepoint of the client has destroyed all the savepoints
+	 * defined after it, the automatic savepoint included.  A new one can not
+	 * be created here: the subtransaction is only restarted once this command
+	 * is finished.  Forget the automatic savepoint instead, so that the next
+	 * statement adds one on top of the client's savepoint without a release.
+	 * The release would find an automatic savepoint that is older than the
+	 * client's savepoint and release both.
+	 */
+	if (rollback_to_client)
+		slr_pending = false;
 
 	/* SPI calls are internal */
 	if (dest->mydest == DestSPI
