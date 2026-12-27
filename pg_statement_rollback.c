@@ -272,6 +272,7 @@ slr_ProcessUtility(SLR_PROCESSUTILITY_PROTO)
 #endif
 	bool release_add_savepoint = false;
 	bool add_savepoint = false;
+	bool released_by_client = false;
 
 	/*
 	 * Generic detection of dumps (and, more generally, of read-only work)
@@ -409,7 +410,25 @@ slr_ProcessUtility(SLR_PROCESSUTILITY_PROTO)
 					add_savepoint = true;
 				break;
 			case TRANS_STMT_RELEASE:
-				/* do nothing on RELEASE SAVEPOINT call */
+				/*
+				 * Nothing to do on RELEASE SAVEPOINT call, unless the client
+				 * releases the automatic savepoint itself: it must not be
+				 * released a second time by the next statement.
+				 */
+#if PG_VERSION_NUM >= 110000
+				name = stmt->savepoint_name;
+#else
+				foreach(cell, stmt->options)
+				{
+					DefElem    *elem = lfirst(cell);
+
+					if (strcmp(elem->defname, "savepoint_name") == 0)
+						name = strVal(elem->arg);
+				}
+#endif
+				if (slr_enabled && name != NULL &&
+						strcmp(name, slr_savepoint_name) == 0)
+					released_by_client = true;
 				break;
 			case TRANS_STMT_ROLLBACK_TO:
 				/* explicit SAVEPOINT handling, do nothing */
@@ -469,6 +488,13 @@ slr_ProcessUtility(SLR_PROCESSUTILITY_PROTO)
 		PG_RE_THROW();
 	}
 	PG_END_TRY();
+
+	/*
+	 * The client has released the automatic savepoint.  The next statement
+	 * that needs one creates it, without a release.
+	 */
+	if (released_by_client)
+		slr_pending = false;
 
 	/* SPI calls are internal */
 	if (dest->mydest == DestSPI
