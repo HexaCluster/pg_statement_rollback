@@ -118,6 +118,8 @@ void    slr_restore_resowner(void);
 void    slr_add_savepoint(void);
 void    slr_release_savepoint(void);
 static void slr_log(const char *kind);
+static void slr_reset_resowner(void *arg);
+static void slr_register_reset_resowner(MemoryContext context);
 bool slr_is_write_query(QueryDesc *queryDesc);
 
 #if PG_VERSION_NUM >= 160000
@@ -138,6 +140,7 @@ static int      slr_nest_planner_level = 0;
 static ResourceOwner oldresowner = NULL;
 static ResourceOwner newresowner = NULL;
 static MemoryContext slrPortalContext = NULL;
+static bool     slr_released_in_portal = false; /* savepoint released alone */
 
 /*
  * Resource owner and portal memory context saved by slr_ExecutorStart() for a
@@ -257,7 +260,7 @@ _PG_fini(void)
 static PlannedStmt*
 slr_planner(SLR_PLANNERHOOK_PROTO)
 {
-	PlannedStmt *stmt;
+	PlannedStmt *stmt = NULL;
 
 	/*
 	 * For planners at executor level 0, remember that
@@ -270,10 +273,29 @@ slr_planner(SLR_PLANNERHOOK_PROTO)
 	elog(DEBUG1, "RSL: increase nest planner level (slr_nest_executor_level %d, slr_nest_planner_level %d, slr_planner_done %d).",
 			slr_nest_executor_level, slr_nest_planner_level, slr_planner_done);
 
-	if (prev_planner_hook)
-		stmt = prev_planner_hook(SLR_PLANNERHOOK_ARGS);
-	else
-		stmt = standard_planner(SLR_PLANNERHOOK_ARGS);
+	PG_TRY();
+	{
+		if (prev_planner_hook)
+			stmt = prev_planner_hook(SLR_PLANNERHOOK_ARGS);
+		else
+			stmt = standard_planner(SLR_PLANNERHOOK_ARGS);
+	}
+	PG_CATCH();
+	{
+		/*
+		 * The planner can fail, for example when it evaluates a constant
+		 * expression.  The nesting level must be restored, otherwise it
+		 * never comes back to 0 and no automatic savepoint is created for
+		 * the rest of the session.  A failed top level planner stage is
+		 * terminated too: a following statement that runs a cached plan
+		 * does not come back here to say so.
+		 */
+		slr_nest_planner_level--;
+		if (slr_nest_executor_level == 0 && slr_nest_planner_level == 0)
+			slr_planner_done = true;
+		PG_RE_THROW();
+	}
+	PG_END_TRY();
 
 	slr_nest_planner_level--;
 
@@ -295,6 +317,7 @@ slr_ProcessUtility(SLR_PROCESSUTILITY_PROTO)
 #endif
 	bool release_add_savepoint = false;
 	bool add_savepoint = false;
+	bool rollback_to_client = false;
 
 	/*
 	 * Generic detection of dumps (and, more generally, of read-only work)
@@ -321,8 +344,16 @@ slr_ProcessUtility(SLR_PROCESSUTILITY_PROTO)
 	 * automatic savepoint right before such a command runs; the !XactReadOnly
 	 * gates further down then prevent it (and any other savepoint) from being
 	 * recreated once the transaction has been switched to READ ONLY.
+	 *
+	 * This is only done for a top level statement.  A SET TRANSACTION run
+	 * from a DO block or a function is nested in the statement that called
+	 * it: releasing the savepoint there would commit the subtransaction the
+	 * caller is running in, in the middle of an SPI call, and crash the
+	 * backend.  PostgreSQL then applies its usual rules to the nested
+	 * command, which works or fails with a regular error.
 	 */
-	if (slr_enabled && slr_pending && IsA(parsetree, VariableSetStmt))
+	if (slr_enabled && slr_pending && slr_nest_executor_level == 0 &&
+		dest->mydest != DestSPI && IsA(parsetree, VariableSetStmt))
 	{
 		VariableSetStmt *setstmt = (VariableSetStmt *) parsetree;
 
@@ -330,9 +361,51 @@ slr_ProcessUtility(SLR_PROCESSUTILITY_PROTO)
 			(strcmp(setstmt->name, "TRANSACTION") == 0 ||
 			 strcmp(setstmt->name, "TRANSACTION SNAPSHOT") == 0))
 		{
+			ResourceOwner subxactowner = CurTransactionResourceOwner;
+			ResourceOwner portalowner = CurrentResourceOwner;
+
 			elog(DEBUG1, "RSL: releasing automatic savepoint before SET %s.",
 					setstmt->name);
 			slr_release_savepoint();
+
+			/*
+			 * The release above has deleted the resource owner of the
+			 * automatic savepoint, and PortalRun() saved a pointer to it
+			 * when it started this statement: it puts that pointer back
+			 * in CurrentResourceOwner once the statement is done.  The
+			 * next statement would then use a resource owner that no
+			 * longer exists.  Here no savepoint is created afterwards, so
+			 * nothing else repairs it.
+			 *
+			 * Register a callback that installs the resource owner of the
+			 * enclosing transaction once PortalRun() has returned.  The
+			 * portal memory context, used by slr_add_savepoint(), is not
+			 * enough: with the extended query protocol the portal is still
+			 * there when the next Parse message is processed.  The message
+			 * memory context is reset before each protocol message, so the
+			 * callback is registered on both and runs once.
+			 *
+			 * The statement itself keeps running with the resource owner
+			 * of its portal, which the release has moved under the
+			 * enclosing transaction.
+			 */
+			if (!slr_pending)
+			{
+				if (portalowner != subxactowner)
+					CurrentResourceOwner = portalowner;
+
+				/*
+				 * A portal created before this statement can still hold
+				 * the callback of slr_add_savepoint(), with the released
+				 * resource owner as the one to restore.
+				 */
+				if (newresowner == subxactowner)
+					newresowner = NULL;
+
+				slr_register_reset_resowner(PortalContext);
+				slr_register_reset_resowner(MessageContext);
+				slr_released_in_portal = true;
+			}
 		}
 	}
 
@@ -394,6 +467,7 @@ slr_ProcessUtility(SLR_PROCESSUTILITY_PROTO)
 				slr_pending = false;
 				break;
 			case TRANS_STMT_SAVEPOINT:
+			case TRANS_STMT_ROLLBACK_TO:
 				/* At this point, previous command (either DML or utility) will
 				* have opened a SAVEPOINT (if a transaction is opened,
 				* otherwise client's SAVEPOINT order will fail anyway).
@@ -415,6 +489,11 @@ slr_ProcessUtility(SLR_PROCESSUTILITY_PROTO)
 				*
 				* We will not issue the SAVEPOINT if the client is using the
 				* same SAVEPOINT name as our automatic SAVEPOINT/
+				*
+				* ROLLBACK TO a savepoint of the client is noted here too,
+				* see below after the execution of the command.  Nothing has
+				* to be done when the target is the automatic savepoint,
+				* ROLLBACK TO keeps it.
 				*/
 #if PG_VERSION_NUM >= 110000
 				name = pstrdup(stmt->savepoint_name);
@@ -429,13 +508,15 @@ slr_ProcessUtility(SLR_PROCESSUTILITY_PROTO)
 #endif
 				if (slr_enabled && name != NULL &&
 						strcmp(name, slr_savepoint_name) != 0)
-					add_savepoint = true;
+				{
+					if (stmt->kind == TRANS_STMT_SAVEPOINT)
+						add_savepoint = true;
+					else
+						rollback_to_client = true;
+				}
 				break;
 			case TRANS_STMT_RELEASE:
 				/* do nothing on RELEASE SAVEPOINT call */
-				break;
-			case TRANS_STMT_ROLLBACK_TO:
-				/* explicit SAVEPOINT handling, do nothing */
 				break;
 			default:
 				elog(ERROR, "RSL: Unexpected transaction kind %d.", stmt->kind);
@@ -492,6 +573,18 @@ slr_ProcessUtility(SLR_PROCESSUTILITY_PROTO)
 		PG_RE_THROW();
 	}
 	PG_END_TRY();
+
+	/*
+	 * ROLLBACK TO a savepoint of the client has destroyed all the savepoints
+	 * defined after it, the automatic savepoint included.  A new one can not
+	 * be created here: the subtransaction is only restarted once this command
+	 * is finished.  Forget the automatic savepoint instead, so that the next
+	 * statement adds one on top of the client's savepoint without a release.
+	 * The release would find an automatic savepoint that is older than the
+	 * client's savepoint and release both.
+	 */
+	if (rollback_to_client)
+		slr_pending = false;
 
 	/* SPI calls are internal */
 	if (dest->mydest == DestSPI
@@ -848,6 +941,42 @@ slr_forget_saved_owner(void *arg)
 		}
 		prev = &saved->next;
 	}
+}
+
+/*
+ * Memory context callback used when the automatic savepoint has been released
+ * without a new one being created (SET TRANSACTION).  PortalRun() has left
+ * CurrentResourceOwner pointing to the resource owner of the released
+ * savepoint: replace it with the one of the current transaction level.  It is
+ * registered on two memory contexts, the first reset does the work.
+ */
+static void
+slr_reset_resowner(void *arg)
+{
+	if (!slr_released_in_portal)
+		return;
+
+	slr_released_in_portal = false;
+
+	if (slr_enabled && slr_xact_opened && CurTransactionResourceOwner != NULL)
+	{
+		CurrentResourceOwner = CurTransactionResourceOwner;
+		elog(DEBUG1, "RSL: resource owner reset after savepoint release.");
+	}
+}
+
+static void
+slr_register_reset_resowner(MemoryContext context)
+{
+	MemoryContextCallback *slr_cb;
+
+	if (context == NULL)
+		return;
+
+	slr_cb = MemoryContextAlloc(context, sizeof(MemoryContextCallback));
+	slr_cb->arg = NULL;
+	slr_cb->func = slr_reset_resowner;
+	MemoryContextRegisterResetCallback(context, slr_cb);
 }
 
 /*
