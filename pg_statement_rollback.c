@@ -319,6 +319,7 @@ slr_ProcessUtility(SLR_PROCESSUTILITY_PROTO)
 #endif
 	bool release_add_savepoint = false;
 	bool add_savepoint = false;
+	bool released_by_client = false;
 	bool chain = false;
 	bool rollback_to_client = false;
 
@@ -526,7 +527,25 @@ slr_ProcessUtility(SLR_PROCESSUTILITY_PROTO)
 				}
 				break;
 			case TRANS_STMT_RELEASE:
-				/* do nothing on RELEASE SAVEPOINT call */
+				/*
+				 * Nothing to do on RELEASE SAVEPOINT call, unless the client
+				 * releases the automatic savepoint itself: it must not be
+				 * released a second time by the next statement.
+				 */
+#if PG_VERSION_NUM >= 110000
+				name = stmt->savepoint_name;
+#else
+				foreach(cell, stmt->options)
+				{
+					DefElem    *elem = lfirst(cell);
+
+					if (strcmp(elem->defname, "savepoint_name") == 0)
+						name = strVal(elem->arg);
+				}
+#endif
+				if (slr_enabled && name != NULL &&
+						strcmp(name, slr_savepoint_name) == 0)
+					released_by_client = true;
 				break;
 			default:
 				elog(ERROR, "RSL: Unexpected transaction kind %d.", stmt->kind);

@@ -20,6 +20,7 @@ TESTS        = 01_slr_basic  \
 	       11_slr_saved_resowner \
 	       12_slr_chain \
 	       13_slr_partition \
+	       14_slr_release_auto \
 	       15_slr_sql_function \
 	       16_slr_function_ddl
 
