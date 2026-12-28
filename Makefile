@@ -4,11 +4,6 @@ PGFILEDESC = "pg_statement_rollback - Automatic rollback at statement level for 
 
 PG_CONFIG = pg_config
 
-PG_CPPFLAGS = -I$(libpq_srcdir)
-PG_LDFLAGS = -L$(libpq_builddir) -lpq
-
-SHLIB_LINK = $(libpq)
-
 DOCS = $(wildcard README*)
 MODULES = pg_statement_rollback
 
@@ -18,7 +13,14 @@ TESTS        = 01_slr_basic  \
 	       04_slr_log_writeonly \
 	       05_slr_write_cte \
 	       06_slr_do_block \
-	       12_slr_chain
+	       07_slr_set_transaction \
+	       08_slr_planner_error \
+	       09_slr_set_transaction_toplevel \
+	       10_slr_rollback_to_savepoint \
+	       11_slr_saved_resowner \
+	       12_slr_chain \
+	       15_slr_sql_function \
+	       16_slr_function_ddl
 
 REGRESS      = $(patsubst test/sql/%.sql,%,$(TESTS))
 REGRESS_OPTS = --inputdir=test
