@@ -18,6 +18,11 @@ TESTS        = 01_slr_basic  \
 	       04_slr_log_writeonly \
 	       05_slr_write_cte \
 	       06_slr_do_block \
+	       07_slr_set_transaction \
+	       08_slr_planner_error \
+	       09_slr_set_transaction_toplevel \
+	       10_slr_rollback_to_savepoint \
+	       11_slr_saved_resowner \
 	       15_slr_sql_function \
 	       16_slr_function_ddl
 
