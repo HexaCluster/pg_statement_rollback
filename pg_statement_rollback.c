@@ -598,6 +598,16 @@ slr_ProcessUtility(SLR_PROCESSUTILITY_PROTO)
 	}
 
 	/*
+	 * A command run by a function does not go through SPI when the function
+	 * is written in SQL.  Nothing more must be done for it either: the
+	 * calling statement is still running, and a savepoint can only be
+	 * released or created between two top level statements.  The deferred
+	 * flag is left as it is, for the end of the calling statement.
+	 */
+	if (slr_nest_executor_level > 0)
+		return;
+
+	/*
 	 * RELEASE and add a SAVEPOINT if we just executed a statement
 	 * that should not rollback on failure of future statement failures.
 	 *
