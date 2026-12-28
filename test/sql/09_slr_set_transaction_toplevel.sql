@@ -41,4 +41,19 @@ COMMIT;
 
 SELECT * FROM tbl_rsl ORDER BY id; -- Should show 1, 3 and 4
 
+\echo Test a SET TRANSACTION that fails after a write
+BEGIN;
+INSERT INTO tbl_rsl VALUES (5);
+SET TRANSACTION ISOLATION LEVEL SERIALIZABLE; -- Should fail, too late
+ROLLBACK TO SAVEPOINT "PgSLRAutoSvpt";
+SET TRANSACTION SNAPSHOT '00000003-0000001B-1'; -- Should fail, too late
+ROLLBACK TO SAVEPOINT "PgSLRAutoSvpt";
+SET TRANSACTION NOT DEFERRABLE; -- Should fail, too late
+ROLLBACK TO SAVEPOINT "PgSLRAutoSvpt";
+SET TRANSACTION ISOLATION LEVEL READ COMMITTED; -- Should work, same level
+INSERT INTO tbl_rsl VALUES (6);
+COMMIT;
+
+SELECT * FROM tbl_rsl ORDER BY id; -- Should show 1, 3, 4, 5 and 6
+
 DROP SCHEMA testrsl CASCADE;

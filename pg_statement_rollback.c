@@ -22,6 +22,7 @@
 #include "tcop/utility.h"
 #include "utils/elog.h"
 #include "utils/guc.h"
+#include "utils/snapmgr.h"
 #if PG_VERSION_NUM < 110000
 #include "nodes/makefuncs.h"
 #include "utils/memutils.h"
@@ -125,6 +126,7 @@ static void slr_reset_resowner(void *arg);
 static void slr_register_reset_resowner(MemoryContext context);
 bool slr_is_write_query(QueryDesc *queryDesc);
 static bool slr_has_more_queries(void *stmt);
+static bool slr_set_transaction_will_fail(VariableSetStmt *stmt);
 
 #if PG_VERSION_NUM >= 160000
 RTEPermissionInfo *localGetRTEPermissionInfo(List *rteperminfos, RangeTblEntry *rte);
@@ -366,7 +368,8 @@ slr_ProcessUtility(SLR_PROCESSUTILITY_PROTO)
 
 		if (setstmt->name != NULL &&
 			(strcmp(setstmt->name, "TRANSACTION") == 0 ||
-			 strcmp(setstmt->name, "TRANSACTION SNAPSHOT") == 0))
+			 strcmp(setstmt->name, "TRANSACTION SNAPSHOT") == 0) &&
+			!slr_set_transaction_will_fail(setstmt))
 		{
 			ResourceOwner subxactowner = CurTransactionResourceOwner;
 			ResourceOwner portalowner = CurrentResourceOwner;
@@ -783,6 +786,60 @@ slr_ProcessUtility(SLR_PROCESSUTILITY_PROTO)
 
 	/* reset defered savepoint */
 	slr_defered_save_resowner = false;
+}
+
+/*
+ * Returns true when a top level SET TRANSACTION is going to fail whether the
+ * automatic savepoint is released or not.
+ *
+ * Once the transaction has taken its first snapshot, PostgreSQL refuses to
+ * change the isolation level or the deferrable mode and to import a snapshot.
+ * Releasing the automatic savepoint for such a command does not help it, and
+ * the client can then no longer roll back to it: the failed command would
+ * take the whole transaction with it.  The savepoint is kept, the command
+ * fails in its subtransaction like any other statement.
+ */
+static bool
+slr_set_transaction_will_fail(VariableSetStmt *stmt)
+{
+	ListCell   *lc;
+
+	if (!FirstSnapshotSet)
+		return false;
+
+	if (strcmp(stmt->name, "TRANSACTION SNAPSHOT") == 0)
+		return true;
+
+	foreach(lc, stmt->args)
+	{
+		DefElem    *item = (DefElem *) lfirst(lc);
+
+		if (strcmp(item->defname, "transaction_deferrable") == 0)
+			return true;
+
+		if (strcmp(item->defname, "transaction_isolation") == 0 &&
+			item->arg != NULL && IsA(item->arg, A_Const))
+		{
+			A_Const    *con = (A_Const *) item->arg;
+			const char *level = strVal(&con->val);
+			int			newlevel;
+
+			if (strcmp(level, "serializable") == 0)
+				newlevel = XACT_SERIALIZABLE;
+			else if (strcmp(level, "repeatable read") == 0)
+				newlevel = XACT_REPEATABLE_READ;
+			else if (strcmp(level, "read committed") == 0)
+				newlevel = XACT_READ_COMMITTED;
+			else
+				newlevel = XACT_READ_UNCOMMITTED;
+
+			/* setting the level the transaction already has is accepted */
+			if (newlevel != XactIsoLevel)
+				return true;
+		}
+	}
+
+	return false;
 }
 
 /*
