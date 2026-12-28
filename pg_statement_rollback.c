@@ -327,6 +327,7 @@ slr_ProcessUtility(SLR_PROCESSUTILITY_PROTO)
 	bool released_by_client = false;
 	bool chain = false;
 	bool rollback_to_client = false;
+	bool released_for_set = false;
 
 	/*
 	 * Generic detection of dumps (and, more generally, of read-only work)
@@ -377,6 +378,7 @@ slr_ProcessUtility(SLR_PROCESSUTILITY_PROTO)
 			elog(DEBUG1, "RSL: releasing automatic savepoint before SET %s.",
 					setstmt->name);
 			slr_release_savepoint();
+			released_for_set = !slr_pending;
 
 			/*
 			 * The release above has deleted the resource owner of the
@@ -758,6 +760,21 @@ slr_ProcessUtility(SLR_PROCESSUTILITY_PROTO)
 
 		/* reset the flag to be extra safe */
 		add_savepoint = false;
+	}
+	/*
+	 * The savepoint has been released for a SET TRANSACTION that has made the
+	 * transaction READ ONLY.  No savepoint is needed in a transaction that is
+	 * read only from its start, there is nothing to lose.  This one has
+	 * written before: without a savepoint, a statement that fails now would
+	 * take those writes with it.  Create one.  It is never released, as the
+	 * transaction cannot write any more, and it is as READ ONLY as its parent.
+	 */
+	else if (released_for_set && XactReadOnly && !slr_pending &&
+			 TransactionIdIsValid(GetTopTransactionIdIfAny()))
+	{
+		elog(DEBUG1, "RSL: ProcessUtility add savepoint, the transaction is now read only and has written.");
+		slr_save_resowner();
+		slr_add_savepoint();
 	}
 	/*
 	 * A nested command asked for a savepoint at the end of this statement.  As

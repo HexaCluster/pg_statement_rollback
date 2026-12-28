@@ -56,4 +56,18 @@ COMMIT;
 
 SELECT * FROM tbl_rsl ORDER BY id; -- Should show 1, 3, 4, 5 and 6
 
+\echo Test a transaction that becomes read only after a write
+BEGIN;
+INSERT INTO tbl_rsl VALUES (7);
+SET TRANSACTION READ ONLY;
+SELECT 1/0; -- Should fail
+ROLLBACK TO SAVEPOINT "PgSLRAutoSvpt";
+SELECT * FROM tbl_rsl WHERE id = 7; -- Should show 1 record
+INSERT INTO tbl_rsl VALUES (8); -- Should fail, the transaction is read only
+ROLLBACK TO SAVEPOINT "PgSLRAutoSvpt";
+SHOW transaction_read_only; -- Should be on
+COMMIT;
+
+SELECT * FROM tbl_rsl ORDER BY id; -- Should show 1, 3, 4, 5, 6 and 7
+
 DROP SCHEMA testrsl CASCADE;
