@@ -658,6 +658,13 @@ slr_ProcessUtility(SLR_PROCESSUTILITY_PROTO)
 	if (rollback_to_client)
 		slr_pending = false;
 
+	/*
+	 * The client has released the automatic savepoint.  The next statement
+	 * that needs one creates it, without a release.
+	 */
+	if (released_by_client)
+		slr_pending = false;
+
 	/* SPI calls are internal */
 	if (dest->mydest == DestSPI
 #if PG_VERSION_NUM >= 90500
