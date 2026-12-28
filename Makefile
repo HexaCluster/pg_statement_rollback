@@ -4,11 +4,6 @@ PGFILEDESC = "pg_statement_rollback - Automatic rollback at statement level for 
 
 PG_CONFIG = pg_config
 
-PG_CPPFLAGS = -I$(libpq_srcdir)
-PG_LDFLAGS = -L$(libpq_builddir) -lpq
-
-SHLIB_LINK = $(libpq)
-
 DOCS = $(wildcard README*)
 MODULES = pg_statement_rollback
 
