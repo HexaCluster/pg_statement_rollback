@@ -54,4 +54,15 @@ COMMIT;
 
 SELECT * FROM tbl_rsl ORDER BY id; -- Should show 1, 3, 4, 5 and 6
 
+\echo Test a write followed by SET TRANSACTION READ ONLY in a DO block
+BEGIN;
+DO $$
+BEGIN
+    INSERT INTO tbl_rsl VALUES (7);
+    SET TRANSACTION READ ONLY;
+END $$;
+SHOW transaction_read_only; -- Should show on
+INSERT INTO tbl_rsl VALUES (8); -- Should fail, the transaction is read only
+ROLLBACK;
+
 DROP SCHEMA testrsl CASCADE;

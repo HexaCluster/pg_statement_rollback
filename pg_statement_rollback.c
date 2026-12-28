@@ -656,7 +656,14 @@ slr_ProcessUtility(SLR_PROCESSUTILITY_PROTO)
 		/* reset the flag to be extra safe */
 		add_savepoint = false;
 	}
-	else if (slr_defered_save_resowner)
+	/*
+	 * A nested command asked for a savepoint at the end of this statement.  As
+	 * above, nothing must be done when the transaction is now READ ONLY: a
+	 * SET TRANSACTION READ ONLY run by a DO block is local to the automatic
+	 * savepoint's subtransaction, releasing it would silently bring the
+	 * transaction back to READ WRITE.
+	 */
+	else if (slr_defered_save_resowner && !XactReadOnly)
 	{
 		elog(DEBUG1, "RSL: ProcessUtility release and add savepoint (slr_nest_executor_level %d, slr_planner_done %d).",
 				slr_nest_executor_level, slr_planner_done);
