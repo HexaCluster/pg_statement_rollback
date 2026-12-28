@@ -111,6 +111,7 @@ static void slr_ExecutorFinish(QueryDesc *queryDesc);
 static void slr_ProcessUtility(SLR_PROCESSUTILITY_PROTO);
 static PlannedStmt* slr_planner(SLR_PLANNERHOOK_PROTO);
 static void disable_differed_slr(ErrorData *edata);
+static void slr_statement_failed(void);
 
 /* Functions */
 void	_PG_init(void);
@@ -602,6 +603,8 @@ slr_ProcessUtility(SLR_PROCESSUTILITY_PROTO)
 	PG_CATCH();
 	{
 		slr_nest_executor_level--;
+		if (slr_nest_executor_level == 0)
+			slr_statement_failed();
 		PG_RE_THROW();
 	}
 	PG_END_TRY();
@@ -905,6 +908,8 @@ slr_ExecutorRun(QueryDesc *queryDesc, ScanDirection direction,
 	{
 		elog(DEBUG1, "RSL: ExecutorRun decreasing slr_nest_executor_level.");
 		slr_nest_executor_level--;
+		if (slr_nest_executor_level == 0)
+			slr_statement_failed();
 		PG_RE_THROW();
 	}
 	PG_END_TRY();
@@ -933,6 +938,8 @@ slr_ExecutorFinish(QueryDesc *queryDesc)
 	{
 		slr_nest_executor_level--;
 		elog(DEBUG1, "RSL: ExecutorFinish decreasing slr_nest_executor_level.");
+		if (slr_nest_executor_level == 0)
+			slr_statement_failed();
 		PG_RE_THROW();
 	}
 	PG_END_TRY();
@@ -1426,44 +1433,59 @@ slr_is_write_query(QueryDesc *queryDesc)
 	return false;
 }
 
+/*
+ * Forget what was prepared for a statement that has failed.
+ *
+ * This is called from the log hook below, and from the PG_CATCH blocks of the
+ * hooks when the error reaches the top level.  The log hook alone is not
+ * enough: PostgreSQL only calls it for a message that goes to the server log,
+ * so it is skipped for an ERROR when log_min_messages is fatal or panic.  The
+ * deferred flag set by a nested write then survived the failure, and the
+ * ROLLBACK TO sent by the client released and created the savepoint in the
+ * middle of its own rollback.
+ */
+static void
+slr_statement_failed(void)
+{
+	/* Do not ask for automatic savepoint if previous statement has an error */
+	slr_defered_save_resowner = false;
+
+	/*
+	 * If slr_save_resowner() ran for the statement that is now
+	 * erroring out (in ExecutorStart, or in ProcessUtility before
+	 * executing the utility command), the matching slr_add_savepoint()
+	 * that would normally consume and clear oldresowner/slrPortalContext
+	 * never gets to run: the executor/utility call never reaches its
+	 * normal completion path on error, it just unwinds via PG_CATCH.
+	 *
+	 * The (sub)transaction state those variables refer to is about to
+	 * be torn down by the error abort machinery, so they must not
+	 * survive past this point:
+	 *
+	 * - oldresowner: if left set, the next slr_save_resowner() call
+	 *   (for the next statement) trips
+	 *   Assert(oldresowner == NULL) on a --enable-cassert build, and
+	 *   crashes the backend.
+	 *
+	 * - slrPortalContext: if left set, it may point at a portal
+	 *   context already destroyed by the abort, and a later
+	 *   slr_add_savepoint() would allocate into it / register a reset
+	 *   callback on freed memory.
+	 *
+	 * CurrentResourceOwner itself was never modified by
+	 * slr_save_resowner() (it only reads it), so there is nothing to
+	 * restore here -- simply forgetting the stashed values is
+	 * sufficient and correct.
+	 */
+	oldresowner = NULL;
+	slrPortalContext = NULL;
+}
+
 static void
 disable_differed_slr(ErrorData *edata)
 {
-	/* Do not ask for automatic savepoint if previous statement has an error */
 	if (edata->elevel >= ERROR)
-	{
-		slr_defered_save_resowner = false;
-
-		/*
-		 * If slr_save_resowner() ran for the statement that is now
-		 * erroring out (in ExecutorStart, or in ProcessUtility before
-		 * executing the utility command), the matching slr_add_savepoint()
-		 * that would normally consume and clear oldresowner/slrPortalContext
-		 * never gets to run: the executor/utility call never reaches its
-		 * normal completion path on error, it just unwinds via PG_CATCH.
-		 *
-		 * The (sub)transaction state those variables refer to is about to
-		 * be torn down by the error abort machinery, so they must not
-		 * survive past this point:
-		 *
-		 * - oldresowner: if left set, the next slr_save_resowner() call
-		 *   (for the next statement) trips
-		 *   Assert(oldresowner == NULL) on a --enable-cassert build, and
-		 *   crashes the backend.
-		 *
-		 * - slrPortalContext: if left set, it may point at a portal
-		 *   context already destroyed by the abort, and a later
-		 *   slr_add_savepoint() would allocate into it / register a reset
-		 *   callback on freed memory.
-		 *
-		 * CurrentResourceOwner itself was never modified by
-		 * slr_save_resowner() (it only reads it), so there is nothing to
-		 * restore here -- simply forgetting the stashed values is
-		 * sufficient and correct.
-		 */
-		oldresowner = NULL;
-		slrPortalContext = NULL;
-	}
+		slr_statement_failed();
 
 	/* Continue chain to previous hook */
 	if (prev_log_hook)
