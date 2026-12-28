@@ -237,7 +237,7 @@ _PG_fini(void)
 static PlannedStmt*
 slr_planner(SLR_PLANNERHOOK_PROTO)
 {
-	PlannedStmt *stmt;
+	PlannedStmt *stmt = NULL;
 
 	/*
 	 * For planners at executor level 0, remember that
@@ -250,10 +250,29 @@ slr_planner(SLR_PLANNERHOOK_PROTO)
 	elog(DEBUG1, "RSL: increase nest planner level (slr_nest_executor_level %d, slr_nest_planner_level %d, slr_planner_done %d).",
 			slr_nest_executor_level, slr_nest_planner_level, slr_planner_done);
 
-	if (prev_planner_hook)
-		stmt = prev_planner_hook(SLR_PLANNERHOOK_ARGS);
-	else
-		stmt = standard_planner(SLR_PLANNERHOOK_ARGS);
+	PG_TRY();
+	{
+		if (prev_planner_hook)
+			stmt = prev_planner_hook(SLR_PLANNERHOOK_ARGS);
+		else
+			stmt = standard_planner(SLR_PLANNERHOOK_ARGS);
+	}
+	PG_CATCH();
+	{
+		/*
+		 * The planner can fail, for example when it evaluates a constant
+		 * expression.  The nesting level must be restored, otherwise it
+		 * never comes back to 0 and no automatic savepoint is created for
+		 * the rest of the session.  A failed top level planner stage is
+		 * terminated too: a following statement that runs a cached plan
+		 * does not come back here to say so.
+		 */
+		slr_nest_planner_level--;
+		if (slr_nest_executor_level == 0 && slr_nest_planner_level == 0)
+			slr_planner_done = true;
+		PG_RE_THROW();
+	}
+	PG_END_TRY();
 
 	slr_nest_planner_level--;
 
@@ -301,8 +320,16 @@ slr_ProcessUtility(SLR_PROCESSUTILITY_PROTO)
 	 * automatic savepoint right before such a command runs; the !XactReadOnly
 	 * gates further down then prevent it (and any other savepoint) from being
 	 * recreated once the transaction has been switched to READ ONLY.
+	 *
+	 * This is only done for a top level statement.  A SET TRANSACTION run
+	 * from a DO block or a function is nested in the statement that called
+	 * it: releasing the savepoint there would commit the subtransaction the
+	 * caller is running in, in the middle of an SPI call, and crash the
+	 * backend.  PostgreSQL then applies its usual rules to the nested
+	 * command, which works or fails with a regular error.
 	 */
-	if (slr_enabled && slr_pending && IsA(parsetree, VariableSetStmt))
+	if (slr_enabled && slr_pending && slr_nest_executor_level == 0 &&
+		dest->mydest != DestSPI && IsA(parsetree, VariableSetStmt))
 	{
 		VariableSetStmt *setstmt = (VariableSetStmt *) parsetree;
 

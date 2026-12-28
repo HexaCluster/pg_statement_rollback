@@ -1,0 +1,78 @@
+-- A statement that fails in the planner must not stop the automatic
+-- savepoints for the statements that follow
+LOAD 'pg_statement_rollback.so';
+SET pg_statement_rollback.enabled TO on;
+SET pg_statement_rollback.enable_writeonly TO on;
+DROP SCHEMA IF EXISTS testrsl CASCADE;
+NOTICE:  schema "testrsl" does not exist, skipping
+CREATE SCHEMA testrsl;
+SET search_path TO testrsl,public;
+CREATE TABLE tbl_rsl(id integer PRIMARY KEY);
+\echo Test write statements after a planner error
+Test write statements after a planner error
+BEGIN;
+SELECT 1/0; -- Fails when the planner folds the constant expression
+ERROR:  division by zero
+ROLLBACK TO SAVEPOINT "PgSLRAutoSvpt";
+INSERT INTO tbl_rsl VALUES (1);
+INSERT INTO tbl_rsl VALUES (2);
+INSERT INTO tbl_rsl VALUES (1); -- Should fail
+ERROR:  duplicate key value violates unique constraint "tbl_rsl_pkey"
+DETAIL:  Key (id)=(1) already exists.
+ROLLBACK TO SAVEPOINT "PgSLRAutoSvpt";
+SELECT count(*) FROM tbl_rsl; -- Should show 2
+ count 
+-------
+     2
+(1 row)
+
+COMMIT;
+\echo Test the next transaction of the session
+Test the next transaction of the session
+BEGIN;
+INSERT INTO tbl_rsl VALUES (3);
+INSERT INTO tbl_rsl VALUES (1); -- Should fail
+ERROR:  duplicate key value violates unique constraint "tbl_rsl_pkey"
+DETAIL:  Key (id)=(1) already exists.
+ROLLBACK TO SAVEPOINT "PgSLRAutoSvpt";
+SELECT count(*) FROM tbl_rsl; -- Should show 3
+ count 
+-------
+     3
+(1 row)
+
+COMMIT;
+\echo Test EXECUTE of a prepared statement after a planner error
+Test EXECUTE of a prepared statement after a planner error
+SET plan_cache_mode TO force_generic_plan;
+PREPARE ins(integer) AS INSERT INTO tbl_rsl VALUES ($1);
+BEGIN;
+EXECUTE ins(4);
+SELECT 1/0;
+ERROR:  division by zero
+ROLLBACK TO SAVEPOINT "PgSLRAutoSvpt";
+EXECUTE ins(5);
+EXECUTE ins(5); -- Should fail
+ERROR:  duplicate key value violates unique constraint "tbl_rsl_pkey"
+DETAIL:  Key (id)=(5) already exists.
+ROLLBACK TO SAVEPOINT "PgSLRAutoSvpt";
+SELECT count(*) FROM tbl_rsl; -- Should show 5
+ count 
+-------
+     5
+(1 row)
+
+COMMIT;
+DEALLOCATE ins;
+SELECT * FROM tbl_rsl ORDER BY id; -- Should show 1 to 5
+ id 
+----
+  1
+  2
+  3
+  4
+  5
+(5 rows)
+
+DROP SCHEMA testrsl CASCADE;
+NOTICE:  drop cascades to table tbl_rsl
