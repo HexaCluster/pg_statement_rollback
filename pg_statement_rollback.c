@@ -317,8 +317,16 @@ slr_ProcessUtility(SLR_PROCESSUTILITY_PROTO)
 	 * automatic savepoint right before such a command runs; the !XactReadOnly
 	 * gates further down then prevent it (and any other savepoint) from being
 	 * recreated once the transaction has been switched to READ ONLY.
+	 *
+	 * This is only done for a top level statement.  A SET TRANSACTION run
+	 * from a DO block or a function is nested in the statement that called
+	 * it: releasing the savepoint there would commit the subtransaction the
+	 * caller is running in, in the middle of an SPI call, and crash the
+	 * backend.  PostgreSQL then applies its usual rules to the nested
+	 * command, which works or fails with a regular error.
 	 */
-	if (slr_enabled && slr_pending && IsA(parsetree, VariableSetStmt))
+	if (slr_enabled && slr_pending && slr_nest_executor_level == 0 &&
+		dest->mydest != DestSPI && IsA(parsetree, VariableSetStmt))
 	{
 		VariableSetStmt *setstmt = (VariableSetStmt *) parsetree;
 

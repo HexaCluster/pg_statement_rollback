@@ -18,6 +18,7 @@ TESTS        = 01_slr_basic  \
 	       04_slr_log_writeonly \
 	       05_slr_write_cte \
 	       06_slr_do_block \
+	       07_slr_set_transaction
 	       08_slr_planner_error
 
 REGRESS      = $(patsubst test/sql/%.sql,%,$(TESTS))
