@@ -18,12 +18,14 @@
 #include "executor/executor.h"
 #include "nodes/pg_list.h"
 #include "optimizer/planner.h"
+#include "tcop/pquery.h"
 #include "tcop/utility.h"
 #include "utils/elog.h"
 #include "utils/guc.h"
 #if PG_VERSION_NUM < 110000
 #include "nodes/makefuncs.h"
 #include "utils/memutils.h"
+#include "utils/portal.h"
 #endif
 
 #if PG_VERSION_NUM < 90500
@@ -122,6 +124,7 @@ static void slr_chain_add_savepoint(void *arg);
 static void slr_reset_resowner(void *arg);
 static void slr_register_reset_resowner(MemoryContext context);
 bool slr_is_write_query(QueryDesc *queryDesc);
+static bool slr_has_more_queries(void *stmt);
 
 #if PG_VERSION_NUM >= 160000
 RTEPermissionInfo *localGetRTEPermissionInfo(List *rteperminfos, RangeTblEntry *rte);
@@ -687,6 +690,24 @@ slr_ProcessUtility(SLR_PROCESSUTILITY_PROTO)
 		return;
 
 	/*
+	 * A NOTIFY added by a rule can be followed by other queries of the same
+	 * statement.  As in slr_ExecutorEnd(), the savepoint is left for the end
+	 * of the statement.
+	 */
+	if (slr_enabled && slr_nest_executor_level == 0 &&
+#if PG_VERSION_NUM >= 100000
+			slr_has_more_queries(pstmt)
+#else
+			slr_has_more_queries(parsetree)
+#endif
+			)
+	{
+		elog(DEBUG1, "RSL: ProcessUtility defer the savepoint, the statement has more queries.");
+		slr_defered_save_resowner = true;
+		return;
+	}
+
+	/*
 	 * RELEASE and add a SAVEPOINT if we just executed a statement
 	 * that should not rollback on failure of future statement failures.
 	 *
@@ -825,6 +846,26 @@ slr_ExecutorStart(QueryDesc *queryDesc, int eflags)
 }
 
 /*
+ * Returns true when the query, or the utility command, is one of those that
+ * a rule has made of a single statement and it is not the last of them.
+ */
+static bool
+slr_has_more_queries(void *stmt)
+{
+	if (ActivePortal == NULL || stmt == NULL)
+		return false;
+
+	if (list_length(ActivePortal->stmts) < 2)
+		return false;
+
+	/* a cursor closed by another statement is not part of this portal */
+	if (!list_member_ptr(ActivePortal->stmts, stmt))
+		return false;
+
+	return (llast(ActivePortal->stmts) != stmt);
+}
+
+/*
  * ExecutorRun hook: we track nesting depth, and RELEASE / SAVEPOINT for top
  * level executor.
  */
@@ -925,27 +966,45 @@ slr_ExecutorEnd(QueryDesc *queryDesc)
 			 )
 		)
 	{
-		SlrSavedOwner *saved = slr_find_saved_owner(queryDesc);
-
-		/*
-		 * Use what slr_ExecutorStart() saved for this query.  There is
-		 * nothing saved when the conditions were not met at that time, for
-		 * example when the extension has been enabled by the query itself:
-		 * no savepoint is created then.  Neither when the transaction is
-		 * over, a portal can be dropped by COMMIT or ROLLBACK.
-		 */
-		if (saved != NULL && slr_xact_opened)
+		if (slr_has_more_queries(queryDesc->plannedstmt))
 		{
-			oldresowner = saved->resowner;
-			slrPortalContext = saved->portalContext;
-
-			/* Release an automatic SAVEPOINT if there's one */
-			slr_release_savepoint();
-			/* And create a new one */
-			slr_add_savepoint();
+			/*
+			 * The statement of the client is not finished: a rule has
+			 * rewritten it into several queries and this one is not the
+			 * last.  A savepoint taken now would keep the work of this
+			 * query when a following one fails.  Ask for the savepoint at
+			 * the end of the statement.  The resource owner saved by
+			 * slr_ExecutorStart() is forgotten with this query, the next
+			 * query saves its own.
+			 */
+			elog(DEBUG1, "RSL: ExecutorEnd defer the savepoint, the statement has more queries.");
+			slr_defered_save_resowner = true;
 		}
+		else
+		{
+			SlrSavedOwner *saved = slr_find_saved_owner(queryDesc);
 
-		slr_defered_save_resowner = false;
+			/*
+			 * Use what slr_ExecutorStart() saved for this query.  There is
+			 * nothing saved when the conditions were not met at that time,
+			 * for example when the extension has been enabled by the query
+			 * itself: no savepoint is created then.  Neither when the
+			 * transaction is over, a portal can be dropped by COMMIT or
+			 * ROLLBACK.
+			 */
+			if (saved != NULL && slr_xact_opened)
+			{
+				oldresowner = saved->resowner;
+				slrPortalContext = saved->portalContext;
+
+				/* Release an automatic SAVEPOINT if there's one */
+				slr_release_savepoint();
+				/* And create a new one */
+				slr_add_savepoint();
+			}
+
+			slr_defered_save_resowner = false;
+		}
 	}
 
 	if (prev_ExecutorEnd)
