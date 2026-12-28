@@ -118,6 +118,7 @@ void    slr_restore_resowner(void);
 void    slr_add_savepoint(void);
 void    slr_release_savepoint(void);
 static void slr_log(const char *kind);
+static void slr_chain_add_savepoint(void *arg);
 static void slr_reset_resowner(void *arg);
 static void slr_register_reset_resowner(MemoryContext context);
 bool slr_is_write_query(QueryDesc *queryDesc);
@@ -140,6 +141,7 @@ static int      slr_nest_planner_level = 0;
 static ResourceOwner oldresowner = NULL;
 static ResourceOwner newresowner = NULL;
 static MemoryContext slrPortalContext = NULL;
+static bool     slr_chain_pending = false; /* AND CHAIN, savepoint to create */
 static bool     slr_released_in_portal = false; /* savepoint released alone */
 
 /*
@@ -317,6 +319,7 @@ slr_ProcessUtility(SLR_PROCESSUTILITY_PROTO)
 #endif
 	bool release_add_savepoint = false;
 	bool add_savepoint = false;
+	bool chain = false;
 	bool rollback_to_client = false;
 
 	/*
@@ -465,6 +468,13 @@ slr_ProcessUtility(SLR_PROCESSUTILITY_PROTO)
 				slr_xact_opened = false;
 				/* any existing SAVEPOINT will automatically be released */
 				slr_pending = false;
+#if PG_VERSION_NUM >= 120000
+				/* AND CHAIN starts a new transaction, see below */
+				if ((stmt->kind == TRANS_STMT_COMMIT ||
+					 stmt->kind == TRANS_STMT_ROLLBACK) && stmt->chain &&
+					slr_nest_executor_level == 0 && dest->mydest != DestSPI)
+					chain = true;
+#endif
 				break;
 			case TRANS_STMT_SAVEPOINT:
 			case TRANS_STMT_ROLLBACK_TO:
@@ -575,6 +585,26 @@ slr_ProcessUtility(SLR_PROCESSUTILITY_PROTO)
 	PG_END_TRY();
 
 	/*
+	 * COMMIT AND CHAIN and ROLLBACK AND CHAIN start a new transaction, which
+	 * needs its initial savepoint like one opened with BEGIN.  The current
+	 * transaction is only ended, and the new one started, once this command
+	 * is completed, so the savepoint can not be created here.  It is created
+	 * when the message memory context is reset, before the next message from
+	 * the client is read.  The transaction is also only marked as opened
+	 * at that time: a deferred trigger fired by the commit can run a query,
+	 * which must not create a savepoint.
+	 */
+	if (chain && MessageContext != NULL)
+	{
+		MemoryContextCallback *slr_cb;
+
+		slr_cb = MemoryContextAlloc(MessageContext,
+									sizeof(MemoryContextCallback));
+		slr_cb->arg = NULL;
+		slr_cb->func = slr_chain_add_savepoint;
+		MemoryContextRegisterResetCallback(MessageContext, slr_cb);
+		slr_chain_pending = true;
+	}
 	 * A utility command run by a function is not followed by a savepoint,
 	 * but what it has done must not be undone when a later statement fails
 	 * and the client rolls back to the automatic savepoint.  Ask for a
@@ -912,6 +942,53 @@ slr_restore_resowner(void)
 		elog(DEBUG1, "RSL: restoring Resource owner.");
 		slr_log("SAVEPOINT");
 	}
+}
+
+/*
+ * Message memory context callback: create the initial savepoint of a
+ * transaction started by COMMIT AND CHAIN or ROLLBACK AND CHAIN.  No portal is
+ * running at this point, so there is no resource owner to save and restore.
+ */
+static void
+slr_chain_add_savepoint(void *arg)
+{
+	MemoryContext oldcontext = CurrentMemoryContext;
+
+	if (!slr_chain_pending)
+		return;
+
+	slr_chain_pending = false;
+
+	/* The commit has failed, or the new transaction is already over */
+	if (!IsTransactionBlock())
+		return;
+
+	slr_xact_opened = true;
+
+	/*
+	 * No savepoint when a statement of the same query string has failed or
+	 * has defined a savepoint, and in a read only transaction.
+	 */
+	if (!slr_enabled || slr_pending || XactReadOnly ||
+		IsAbortedTransactionBlockState() ||
+		GetCurrentTransactionNestLevel() != 1)
+		return;
+
+	elog(DEBUG1, "RSL: adding savepoint %s after AND CHAIN.",
+		 slr_savepoint_name);
+
+	/* See slr_add_savepoint() about the memory context */
+	MemoryContextSwitchTo(CurTransactionContext);
+
+	DefineSavepoint(slr_savepoint_name);
+	CommitTransactionCommand();
+	CommandCounterIncrement();
+
+	MemoryContextSwitchTo(oldcontext);
+
+	slr_pending = true;
+
+	slr_log("SAVEPOINT");
 }
 
 /*
