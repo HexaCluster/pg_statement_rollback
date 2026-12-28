@@ -234,7 +234,7 @@ _PG_fini(void)
 static PlannedStmt*
 slr_planner(SLR_PLANNERHOOK_PROTO)
 {
-	PlannedStmt *stmt;
+	PlannedStmt *stmt = NULL;
 
 	/*
 	 * For planners at executor level 0, remember that
@@ -247,10 +247,29 @@ slr_planner(SLR_PLANNERHOOK_PROTO)
 	elog(DEBUG1, "RSL: increase nest planner level (slr_nest_executor_level %d, slr_nest_planner_level %d, slr_planner_done %d).",
 			slr_nest_executor_level, slr_nest_planner_level, slr_planner_done);
 
-	if (prev_planner_hook)
-		stmt = prev_planner_hook(SLR_PLANNERHOOK_ARGS);
-	else
-		stmt = standard_planner(SLR_PLANNERHOOK_ARGS);
+	PG_TRY();
+	{
+		if (prev_planner_hook)
+			stmt = prev_planner_hook(SLR_PLANNERHOOK_ARGS);
+		else
+			stmt = standard_planner(SLR_PLANNERHOOK_ARGS);
+	}
+	PG_CATCH();
+	{
+		/*
+		 * The planner can fail, for example when it evaluates a constant
+		 * expression.  The nesting level must be restored, otherwise it
+		 * never comes back to 0 and no automatic savepoint is created for
+		 * the rest of the session.  A failed top level planner stage is
+		 * terminated too: a following statement that runs a cached plan
+		 * does not come back here to say so.
+		 */
+		slr_nest_planner_level--;
+		if (slr_nest_executor_level == 0 && slr_nest_planner_level == 0)
+			slr_planner_done = true;
+		PG_RE_THROW();
+	}
+	PG_END_TRY();
 
 	slr_nest_planner_level--;
 
