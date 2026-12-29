@@ -128,6 +128,9 @@ static void slr_forget_levels(int level);
 static void slr_push_level(int level);
 static void slr_define_savepoint(void);
 static void slr_check_savepoint(void);
+static bool slr_is_unnamed_portal(void);
+static void slr_defer_savepoint(void);
+static void slr_defered_savepoint(void);
 static void slr_log(const char *kind);
 static void slr_chain_add_savepoint(void);
 static void slr_check_chain(void);
@@ -181,6 +184,7 @@ typedef struct SlrSavedOwner
 	QueryDesc	   *queryDesc;
 	ResourceOwner	resowner;
 	MemoryContext	portalContext;
+	bool			done;	/* savepoint already created, see slr_message_end() */
 	struct SlrSavedOwner *next;
 	MemoryContextCallback cb;
 } SlrSavedOwner;
@@ -391,6 +395,7 @@ slr_ProcessUtility(SLR_PROCESSUTILITY_PROTO)
 	 * command, which works or fails with a regular error.
 	 */
 	if (IsA(parsetree, VariableSetStmt) && dest->mydest != DestSPI &&
+		ActivePortal != NULL &&
 		slr_savepoint_allowed() && slr_savepoint_on_top())
 	{
 		VariableSetStmt *setstmt = (VariableSetStmt *) parsetree;
@@ -676,7 +681,7 @@ slr_ProcessUtility(SLR_PROCESSUTILITY_PROTO)
 	 * does for a nested write.  The commands are the ones that get a
 	 * savepoint when they are run at top level.
 	 */
-	if (slr_enabled && slr_nest_executor_level > 0 &&
+	if (slr_enabled && (slr_nest_executor_level > 0 || ActivePortal == NULL) &&
 #if PG_VERSION_NUM >= 90500
 		!IN_PARALLEL_WORKER &&
 #endif
@@ -686,7 +691,7 @@ slr_ProcessUtility(SLR_PROCESSUTILITY_PROTO)
 		!IsA(parsetree, PlannedStmt))
 	{
 		elog(DEBUG1, "RSL: ProcessUtility enable slr_defered_save_resowner.");
-		slr_defered_save_resowner = true;
+		slr_defer_savepoint();
 	}
 
 	/*
@@ -730,9 +735,20 @@ slr_ProcessUtility(SLR_PROCESSUTILITY_PROTO)
 	 * calling statement is still running, and a savepoint can only be
 	 * released or created between two top level statements.  The deferred
 	 * flag is left as it is, for the end of the calling statement.
+	 *
+	 * Without active portal the function has been called by the client with a
+	 * function call message, or it checks a parameter in a Bind message.
 	 */
-	if (slr_nest_executor_level > 0)
+	if (slr_nest_executor_level > 0 || ActivePortal == NULL)
 		return;
+
+	/* See slr_is_unnamed_portal(), the savepoint is created a bit later */
+	if (!slr_is_unnamed_portal())
+	{
+		if (release_add_savepoint || add_savepoint)
+			slr_defer_savepoint();
+		return;
+	}
 
 	/*
 	 * A NOTIFY added by a rule can be followed by other queries of the same
@@ -857,10 +873,26 @@ slr_ProcessUtility(SLR_PROCESSUTILITY_PROTO)
 static void
 slr_ExecutorStart(QueryDesc *queryDesc, int eflags)
 {
-	if (prev_ExecutorStart)
-		prev_ExecutorStart(queryDesc, eflags);
-	else
-		standard_ExecutorStart(queryDesc, eflags);
+	/*
+	 * Functions can be executed at this stage, by the pruning of partitions for
+	 * example.  Their queries must not be seen as top level statements.
+	 */
+	slr_nest_executor_level++;
+
+	PG_TRY();
+	{
+		if (prev_ExecutorStart)
+			prev_ExecutorStart(queryDesc, eflags);
+		else
+			standard_ExecutorStart(queryDesc, eflags);
+		slr_nest_executor_level--;
+	}
+	PG_CATCH();
+	{
+		slr_nest_executor_level--;
+		PG_RE_THROW();
+	}
+	PG_END_TRY();
 
 #if PG_VERSION_NUM >= 90500
 	if IN_PARALLEL_WORKER
@@ -884,7 +916,7 @@ slr_ExecutorStart(QueryDesc *queryDesc, int eflags)
 	 * slr_ExecutorStart() paired with the create in slr_ExecutorEnd().
 	 */
 	if (slr_enabled && slr_nest_executor_level == 0 && slr_planner_done
-			&& !XactReadOnly)
+			&& !XactReadOnly && slr_is_unnamed_portal())
 	{
 		elog(DEBUG1, "RSL: ExecutorStart save ResourcesOwner.");
 		/*
@@ -971,6 +1003,30 @@ slr_ExecutorRun(QueryDesc *queryDesc, ScanDirection direction,
 		PG_RE_THROW();
 	}
 	PG_END_TRY();
+
+	/*
+	 * With the extended query protocol slr_ExecutorEnd() is only called when a
+	 * later message drops the portal of a SELECT.  If this message fails before
+	 * that, a statement that can not be parsed for example, the writes done by
+	 * a function and the row locks would be lost.  Have the savepoint created
+	 * by slr_message_end() if this is not done before.
+	 */
+	if (slr_nest_executor_level == 0 && slr_planner_done &&
+#if PG_VERSION_NUM >= 90500
+		!IN_PARALLEL_WORKER &&
+#endif
+		slr_enabled && slr_xact_opened && !XactReadOnly)
+	{
+		if (slr_defered_save_resowner || !slr_enable_writeonly ||
+			slr_is_write_query(queryDesc))
+		{
+			SlrSavedOwner *saved = slr_find_saved_owner(queryDesc);
+
+			if (saved != NULL)
+				saved->done = false;
+			slr_defer_savepoint();
+		}
+	}
 }
 
 /*
@@ -1056,7 +1112,7 @@ slr_ExecutorEnd(QueryDesc *queryDesc)
 			 * ROLLBACK, or when it is aborted, a suspended portal can still
 			 * be closed by the client.
 			 */
-			if (saved != NULL && slr_savepoint_allowed())
+			if (saved != NULL && !saved->done && slr_savepoint_allowed())
 			{
 				oldresowner = saved->resowner;
 				slrPortalContext = saved->portalContext;
@@ -1065,9 +1121,9 @@ slr_ExecutorEnd(QueryDesc *queryDesc)
 				slr_release_savepoint();
 				/* And create a new one */
 				slr_add_savepoint();
-			}
 
-			slr_defered_save_resowner = false;
+				slr_defered_save_resowner = false;
+			}
 		}
 	}
 
@@ -1158,7 +1214,61 @@ slr_message_end(void *arg)
 	slr_message_cb = false;
 	slr_restore_resowner(NULL);
 	slr_chain_add_savepoint();
+	slr_defered_savepoint();
 	slr_check_savepoint();
+}
+
+/*
+ * The savepoint can only be created by the hooks at the end of a statement sent
+ * by the client.  A query executed by a function is also seen at the nesting
+ * level 0 when the function is not called by a query: function call message, or
+ * constraint of a domain checked on a parameter by the Bind message.  Changing
+ * the subtransaction there would corrupt the state of the function and crash
+ * the backend.
+ *
+ * The statements of the simple query protocol always use the unnamed portal and
+ * the cursors of the functions never do.  The other portals can't be told from
+ * a cursor by their name, their savepoint is created by slr_message_end().
+ */
+static bool
+slr_is_unnamed_portal(void)
+{
+	return (ActivePortal != NULL && PortalContext != NULL &&
+			ActivePortal->name[0] == '\0');
+}
+
+/*
+ * Ask for a savepoint at the end of the statement, or before the next message
+ * of the client is read at the latest.
+ */
+static void
+slr_defer_savepoint(void)
+{
+	slr_defered_save_resowner = true;
+	slr_register_message_end();
+}
+
+/* Called by slr_message_end() to create a savepoint that is still expected */
+static void
+slr_defered_savepoint(void)
+{
+	SlrSavedOwner *saved;
+
+	if (!slr_defered_save_resowner)
+		return;
+
+	slr_defered_save_resowner = false;
+
+	if (!slr_savepoint_allowed() || XactReadOnly)
+		return;
+
+	slr_release_savepoint();
+	slr_define_savepoint();
+	slr_log("SAVEPOINT");
+
+	/* Nothing more to do when the portals already executed are dropped */
+	for (saved = slr_saved_owners; saved != NULL; saved = saved->next)
+		saved->done = true;
 }
 
 static void
@@ -1305,6 +1415,7 @@ slr_save_query_resowner(QueryDesc *queryDesc)
 	saved->queryDesc = queryDesc;
 	saved->resowner = CurrentResourceOwner;
 	saved->portalContext = PortalContext;
+	saved->done = false;
 	saved->next = slr_saved_owners;
 	slr_saved_owners = saved;
 
