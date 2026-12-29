@@ -130,6 +130,8 @@ static void slr_define_savepoint(void);
 static void slr_check_savepoint(void);
 static void slr_log(const char *kind);
 static void slr_chain_add_savepoint(void);
+static void slr_check_chain(void);
+static void slr_xact_callback(XactEvent event, void *arg);
 bool slr_is_write_query(QueryDesc *queryDesc);
 static bool slr_has_more_queries(void *stmt);
 
@@ -150,6 +152,7 @@ static int      slr_nest_planner_level = 0;
 static ResourceOwner oldresowner = NULL;
 static MemoryContext slrPortalContext = NULL;
 static bool     slr_chain_pending = false; /* AND CHAIN, savepoint to create */
+static bool     slr_chain_ended = false; /* and the transaction has ended */
 static bool     slr_restore_pending = false; /* must CurrentResourceOwner be
 					restored at end of the statement? */
 static bool     slr_log_pending = false; /* and SAVEPOINT be logged? */
@@ -212,6 +215,9 @@ _PG_init(void)
 	ProcessUtility_hook = slr_ProcessUtility;
 	prev_log_hook = emit_log_hook;
 	emit_log_hook = disable_differed_slr;
+
+	/* Used to know when the transaction of a COMMIT AND CHAIN is terminated */
+	RegisterXactCallback(slr_xact_callback, NULL);
 
 	/*
 	 * Automatic savepoint
@@ -276,7 +282,7 @@ _PG_fini(void)
 	ExecutorEnd_hook = prev_ExecutorEnd;
 	ProcessUtility_hook = prev_ProcessUtility;
 	emit_log_hook = prev_log_hook;
-
+	UnregisterXactCallback(slr_xact_callback, NULL);
 }
 
 /* Keep track that the planner stage is fully terminated */
@@ -284,6 +290,8 @@ static PlannedStmt*
 slr_planner(SLR_PLANNERHOOK_PROTO)
 {
 	PlannedStmt *stmt = NULL;
+
+	slr_check_chain();
 
 	/*
 	 * For planners at executor level 0, remember that
@@ -346,6 +354,8 @@ slr_ProcessUtility(SLR_PROCESSUTILITY_PROTO)
 	bool chain = false;
 	bool xact_begin = false;
 	bool rollback_to = false;
+
+	slr_check_chain();
 
 	/*
 	 * Generic detection of dumps (and, more generally, of read-only work)
@@ -635,14 +645,17 @@ slr_ProcessUtility(SLR_PROCESSUTILITY_PROTO)
 	 * transaction is only ended, and the new one started, once this command
 	 * is completed, so the savepoint can not be created here.  It is created
 	 * when the message memory context is reset, before the next message from
-	 * the client is read.  The transaction is also only marked as opened
-	 * at that time: a deferred trigger fired by the commit can run a query,
-	 * which must not create a savepoint.
+	 * the client is read, or by the next statement if the client has sent
+	 * several ones in the same query string.  The transaction is only marked
+	 * as opened once the current one has ended, see slr_check_chain(): a
+	 * deferred trigger fired by the commit can run a query, which must not
+	 * create a savepoint.
 	 */
 	if (chain && MessageContext != NULL)
 	{
 		slr_register_message_end();
 		slr_chain_pending = true;
+		slr_chain_ended = false;
 	}
 
 	/*
@@ -1138,6 +1151,29 @@ slr_message_end(void *arg)
 	slr_check_savepoint();
 }
 
+static void
+slr_xact_callback(XactEvent event, void *arg)
+{
+	/* Deferred triggers have already been executed at this point */
+	if (slr_chain_pending &&
+			(event == XACT_EVENT_COMMIT || event == XACT_EVENT_ABORT))
+		slr_chain_ended = true;
+}
+
+/*
+ * Mark as opened the transaction started by COMMIT or ROLLBACK AND CHAIN, before
+ * the execution of the statement that follows in the same query string.
+ */
+static void
+slr_check_chain(void)
+{
+	if (!slr_chain_ended)
+		return;
+
+	slr_chain_ended = false;
+	slr_xact_opened = IsTransactionBlock();
+}
+
 /*
  * Called by slr_message_end() to create the initial savepoint of a
  * transaction started by COMMIT AND CHAIN or ROLLBACK AND CHAIN.  No portal is
@@ -1150,6 +1186,7 @@ slr_chain_add_savepoint(void)
 		return;
 
 	slr_chain_pending = false;
+	slr_chain_ended = false;
 
 	/* The commit has failed, or the new transaction is already over */
 	if (!IsTransactionBlock())

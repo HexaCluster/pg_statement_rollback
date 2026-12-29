@@ -1,0 +1,41 @@
+\set VERBOSITY terse
+\set ECHO all
+LOAD 'pg_statement_rollback.so';
+SET pg_statement_rollback.enabled = 1;
+CREATE TABLE slr_t(id integer PRIMARY KEY);
+INSERT INTO slr_t VALUES (1);
+-- Statements sent in the same query string than the AND CHAIN
+BEGIN\; INSERT INTO slr_t VALUES (2)\; COMMIT AND CHAIN\; INSERT INTO slr_t VALUES (3)\; INSERT INTO slr_t VALUES (1); -- will fail
+ERROR:  duplicate key value violates unique constraint "slr_t_pkey"
+ROLLBACK TO "PgSLRAutoSvpt";
+SELECT id FROM slr_t ORDER BY id; -- must return 1, 2 and 3
+ id 
+----
+  1
+  2
+  3
+(3 rows)
+
+ROLLBACK AND CHAIN\; INSERT INTO slr_t VALUES (4)\; INSERT INTO slr_t VALUES (1); -- will fail
+ERROR:  duplicate key value violates unique constraint "slr_t_pkey"
+ROLLBACK TO "PgSLRAutoSvpt";
+SELECT id FROM slr_t ORDER BY id; -- must return 1, 2 and 4
+ id 
+----
+  1
+  2
+  4
+(3 rows)
+
+COMMIT AND CHAIN\; COMMIT;
+INSERT INTO slr_t VALUES (5);
+SELECT id FROM slr_t ORDER BY id; -- must return 1, 2, 4 and 5
+ id 
+----
+  1
+  2
+  4
+  5
+(4 rows)
+
+DROP TABLE slr_t;
