@@ -1,0 +1,120 @@
+\set VERBOSITY terse
+\set ECHO all
+LOAD 'pg_statement_rollback.so';
+SET pg_statement_rollback.enabled = 1;
+CREATE TABLE slr_t(id integer PRIMARY KEY);
+-- The writes done before READ ONLY must be preserved
+BEGIN;
+INSERT INTO slr_t VALUES (1);
+SET TRANSACTION READ ONLY;
+SELECT 1/0; -- will fail
+ERROR:  division by zero
+ROLLBACK TO "PgSLRAutoSvpt";
+INSERT INTO slr_t VALUES (2); -- will fail, still READ ONLY
+ERROR:  cannot execute INSERT in a read-only transaction
+ROLLBACK TO "PgSLRAutoSvpt";
+SAVEPOINT s1;
+SELECT 1/0; -- will fail
+ERROR:  division by zero
+ROLLBACK TO "PgSLRAutoSvpt";
+ROLLBACK TO s1;
+RELEASE s1;
+SELECT 1/0; -- will fail
+ERROR:  division by zero
+ROLLBACK TO "PgSLRAutoSvpt";
+SHOW transaction_read_only;
+ transaction_read_only 
+-----------------------
+ on
+(1 row)
+
+COMMIT;
+SELECT id FROM slr_t ORDER BY id; -- must return 1
+ id 
+----
+  1
+(1 row)
+
+-- Same thing when this is done by a function
+CREATE FUNCTION slr_readonly(i integer) RETURNS void AS $$
+BEGIN
+    INSERT INTO slr_t VALUES (i);
+    SET TRANSACTION READ ONLY;
+END;
+$$ LANGUAGE plpgsql;
+BEGIN;
+SELECT slr_readonly(2);
+ slr_readonly 
+--------------
+ 
+(1 row)
+
+SELECT 1/0; -- will fail
+ERROR:  division by zero
+ROLLBACK TO "PgSLRAutoSvpt";
+INSERT INTO slr_t VALUES (3); -- will fail, still READ ONLY
+ERROR:  cannot execute INSERT in a read-only transaction
+ROLLBACK TO "PgSLRAutoSvpt";
+SHOW transaction_read_only;
+ transaction_read_only 
+-----------------------
+ on
+(1 row)
+
+COMMIT;
+SELECT id FROM slr_t ORDER BY id; -- must return 1 and 2
+ id 
+----
+  1
+  2
+(2 rows)
+
+-- No savepoint when nothing has been written before
+SET log_min_duration_statement TO -1;
+SET log_duration TO off;
+SET log_statement TO 'all';
+SET client_min_messages TO LOG;
+BEGIN;
+LOG:  statement: BEGIN;
+LOG:  statement: SAVEPOINT PgSLRAutoSvpt; /* automatic savepoint */
+SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY;
+LOG:  statement: SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY;
+LOG:  statement: RELEASE PgSLRAutoSvpt; /* automatic savepoint */
+SELECT id FROM slr_t ORDER BY id;
+LOG:  statement: SELECT id FROM slr_t ORDER BY id;
+ id 
+----
+  1
+  2
+(2 rows)
+
+COMMIT;
+LOG:  statement: COMMIT;
+-- And a last one when it becomes READ ONLY after a write
+BEGIN;
+LOG:  statement: BEGIN;
+LOG:  statement: SAVEPOINT PgSLRAutoSvpt; /* automatic savepoint */
+INSERT INTO slr_t VALUES (3);
+LOG:  statement: INSERT INTO slr_t VALUES (3);
+LOG:  statement: RELEASE PgSLRAutoSvpt; /* automatic savepoint */
+LOG:  statement: SAVEPOINT PgSLRAutoSvpt; /* automatic savepoint */
+SET TRANSACTION READ ONLY;
+LOG:  statement: SET TRANSACTION READ ONLY;
+LOG:  statement: RELEASE PgSLRAutoSvpt; /* automatic savepoint */
+LOG:  statement: SAVEPOINT PgSLRAutoSvpt; /* automatic savepoint */
+SELECT id FROM slr_t ORDER BY id;
+LOG:  statement: SELECT id FROM slr_t ORDER BY id;
+ id 
+----
+  1
+  2
+  3
+(3 rows)
+
+ROLLBACK;
+LOG:  statement: ROLLBACK;
+RESET client_min_messages;
+LOG:  statement: RESET client_min_messages;
+RESET log_statement;
+DROP FUNCTION slr_readonly(integer);
+DROP TABLE slr_t;

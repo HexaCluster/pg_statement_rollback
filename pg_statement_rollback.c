@@ -124,6 +124,7 @@ void    slr_add_savepoint(void);
 void    slr_release_savepoint(void);
 static bool slr_savepoint_allowed(void);
 static bool slr_savepoint_on_top(void);
+static bool slr_nothing_to_lose(void);
 static bool slr_set_requires_release(VariableSetStmt *stmt);
 static void slr_forget_levels(int level);
 static void slr_push_level(int level);
@@ -168,7 +169,13 @@ static bool     slr_check_pending = false; /* must slr_message_end() create a
  * Nesting levels of the subtransactions opened by an automatic savepoint, in
  * ascending order.  The other ones are the savepoints of the client.
  */
-static int     *slr_levels = NULL;
+typedef struct SlrLevel
+{
+	int			level;		/* nesting level of the subtransaction */
+	bool		readonly;	/* was the transaction READ ONLY at that time? */
+} SlrLevel;
+
+static SlrLevel *slr_levels = NULL;
 static int      slr_nlevels = 0;
 static int      slr_maxlevels = 0;
 
@@ -366,7 +373,8 @@ slr_ProcessUtility(SLR_PROCESSUTILITY_PROTO)
 	 * Statement-level rollback is meaningless in a read-only transaction:
 	 * there is no DML whose effects could ever need to be preserved across a
 	 * later statement failure.  We therefore stop creating automatic
-	 * savepoints as soon as the transaction is read-only (XactReadOnly).  This
+	 * savepoints as soon as the transaction is read-only (XactReadOnly), unless
+	 * it has already written something, see slr_nothing_to_lose().  This
 	 * covers pg_dump, pg_dumpbinary, pg_dumpall, pg_restore --data-only of a
 	 * read-only export, renamed binaries, third-party logical dumpers, sessions
 	 * opened with READ ONLY, read-only roles (default_transaction_read_only)
@@ -381,7 +389,7 @@ slr_ProcessUtility(SLR_PROCESSUTILITY_PROTO)
 	 * "ROLLBACK TO <savepoint>".  That initial savepoint opens a subtransaction
 	 * and would make the following "SET TRANSACTION ..." fail ("must not be
 	 * called in a subtransaction").  We handle this just below by releasing the
-	 * automatic savepoint right before such a command runs; the !XactReadOnly
+	 * automatic savepoint right before such a command runs; the read-only
 	 * gates further down then prevent it (and any other savepoint) from being
 	 * recreated once the transaction has been switched to READ ONLY.
 	 *
@@ -765,11 +773,11 @@ slr_ProcessUtility(SLR_PROCESSUTILITY_PROTO)
 	 * RELEASE and add a SAVEPOINT if we just executed a statement
 	 * that should not rollback on failure of future statement failures.
 	 *
-	 * !XactReadOnly is tested here, after the statement ran, so that the
+	 * READ ONLY is tested here, after the statement ran, so that the
 	 * command that switches the transaction to READ ONLY does not itself
 	 * trigger the (re)creation of a savepoint.
 	 */
-	if (release_add_savepoint && !XactReadOnly)
+	if (release_add_savepoint && !slr_nothing_to_lose())
 	{
 		elog(DEBUG1, "RSL: ProcessUtility release and add savepoint (slr_nest_executor_level %d, slr_planner_done %d).",
 				slr_nest_executor_level, slr_planner_done);
@@ -785,7 +793,7 @@ slr_ProcessUtility(SLR_PROCESSUTILITY_PROTO)
 		slr_add_savepoint();
 	}
 	/* Add a SAVEPOINT after a BEGIN, or a SAVEPOINT or RELEASE of the client */
-	else if (add_savepoint && !XactReadOnly && slr_savepoint_allowed())
+	else if (add_savepoint && !slr_nothing_to_lose() && slr_savepoint_allowed())
 	{
 		elog( DEBUG1, "RSL: ProcessUtility add savepoint (slr_nest_executor_level %d, slr_planner_done %d).",
 				slr_nest_executor_level, slr_planner_done);
@@ -829,14 +837,11 @@ slr_ProcessUtility(SLR_PROCESSUTILITY_PROTO)
 		add_savepoint = false;
 	}
 	/*
-	 * A nested command asked for a savepoint at the end of this statement.  As
-	 * above, nothing must be done when the transaction is now READ ONLY: a
-	 * SET TRANSACTION READ ONLY run by a DO block is local to the automatic
-	 * savepoint's subtransaction, releasing it would silently bring the
-	 * transaction back to READ WRITE.  Neither for a transaction command, a
-	 * ROLLBACK TO is not processed yet at this point.
+	 * A nested command asked for a savepoint at the end of this statement.  Not
+	 * for a transaction command, a ROLLBACK TO is not processed yet at this
+	 * point.
 	 */
-	else if (slr_defered_save_resowner && !XactReadOnly &&
+	else if (slr_defered_save_resowner && !slr_nothing_to_lose() &&
 			!IsA(parsetree, TransactionStmt))
 	{
 		elog(DEBUG1, "RSL: ProcessUtility release and add savepoint (slr_nest_executor_level %d, slr_planner_done %d).",
@@ -907,11 +912,11 @@ slr_ExecutorStart(QueryDesc *queryDesc, int eflags)
 	/*
 	 * In a read-only transaction we never create savepoints, so there is no
 	 * need to save the resource owner either.  Keeping this gated on the same
-	 * !XactReadOnly condition as slr_ExecutorEnd() keeps the save in
+	 * read-only condition as slr_ExecutorEnd() keeps the save in
 	 * slr_ExecutorStart() paired with the create in slr_ExecutorEnd().
 	 */
 	if (slr_enabled && slr_nest_executor_level == 0 && slr_planner_done
-			&& !XactReadOnly && slr_is_unnamed_portal())
+			&& !slr_nothing_to_lose() && slr_is_unnamed_portal())
 	{
 		elog(DEBUG1, "RSL: ExecutorStart save ResourcesOwner.");
 		/*
@@ -1010,7 +1015,7 @@ slr_ExecutorRun(QueryDesc *queryDesc, ScanDirection direction,
 #if PG_VERSION_NUM >= 90500
 		!IN_PARALLEL_WORKER &&
 #endif
-		slr_enabled && slr_xact_opened && !XactReadOnly)
+		slr_enabled && slr_xact_opened && !slr_nothing_to_lose())
 	{
 		if (slr_defered_save_resowner || !slr_enable_writeonly ||
 			slr_is_write_query(queryDesc))
@@ -1073,7 +1078,7 @@ slr_ExecutorEnd(QueryDesc *queryDesc)
 		!IN_PARALLEL_WORKER &&
 #endif
 		slr_enabled && slr_nest_executor_level == 0 && slr_planner_done
-		&& !XactReadOnly && (
+		&& !slr_nothing_to_lose() && (
 				!slr_enable_writeonly ||
 			 	slr_defered_save_resowner ||
 			 	slr_is_write_query(queryDesc) 
@@ -1270,7 +1275,7 @@ slr_defered_savepoint(void)
 
 	slr_defered_save_resowner = false;
 
-	if (!slr_savepoint_allowed() || XactReadOnly)
+	if (!slr_savepoint_allowed() || slr_nothing_to_lose())
 		return;
 
 	slr_release_savepoint();
@@ -1329,7 +1334,7 @@ slr_chain_add_savepoint(void)
 	 * No savepoint when a statement of the same query string has failed or
 	 * has defined a savepoint, and in a read only transaction.
 	 */
-	if (!slr_enabled || XactReadOnly ||
+	if (!slr_enabled || slr_nothing_to_lose() ||
 		IsAbortedTransactionBlockState() ||
 		GetCurrentTransactionNestLevel() != 1)
 		return;
@@ -1355,7 +1360,8 @@ slr_check_savepoint(void)
 
 	slr_check_pending = false;
 
-	if (!slr_savepoint_allowed() || XactReadOnly || slr_savepoint_on_top())
+	if (!slr_savepoint_allowed() || slr_nothing_to_lose() ||
+		slr_savepoint_on_top())
 		return;
 
 	slr_define_savepoint();
@@ -1366,7 +1372,7 @@ slr_check_savepoint(void)
 static void
 slr_forget_levels(int level)
 {
-	while (slr_nlevels > 0 && slr_levels[slr_nlevels - 1] >= level)
+	while (slr_nlevels > 0 && slr_levels[slr_nlevels - 1].level >= level)
 		slr_nlevels--;
 }
 
@@ -1381,12 +1387,25 @@ slr_push_level(int level)
 		int		newmax = (slr_maxlevels == 0) ? 16 : slr_maxlevels * 2;
 
 		if (slr_levels == NULL)
-			slr_levels = MemoryContextAlloc(TopMemoryContext, newmax * sizeof(int));
+			slr_levels = MemoryContextAlloc(TopMemoryContext, newmax * sizeof(SlrLevel));
 		else
-			slr_levels = repalloc(slr_levels, newmax * sizeof(int));
+			slr_levels = repalloc(slr_levels, newmax * sizeof(SlrLevel));
 		slr_maxlevels = newmax;
 	}
-	slr_levels[slr_nlevels++] = level;
+	slr_levels[slr_nlevels].level = level;
+	slr_levels[slr_nlevels].readonly = XactReadOnly;
+	slr_nlevels++;
+}
+
+/*
+ * There's no need of a savepoint in a READ ONLY transaction, unless it has
+ * written something before to become READ ONLY.  This is also the case after a
+ * write to a temporary table.
+ */
+static bool
+slr_nothing_to_lose(void)
+{
+	return (XactReadOnly && !TransactionIdIsValid(GetTopTransactionIdIfAny()));
 }
 
 /* Value given to a SET command, NULL if there's none (DEFAULT or RESET) */
@@ -1425,7 +1444,8 @@ slr_set_requires_release(VariableSetStmt *stmt)
 	bool		too_late;
 	bool		result = false;
 
-	if (stmt->name == NULL)
+	/* Can't be changed anymore if READ ONLY, and nothing to do if it's the same */
+	if (stmt->name == NULL || XactReadOnly)
 		return false;
 
 	/* There's a savepoint of the client below the automatic one */
@@ -1531,7 +1551,7 @@ slr_savepoint_on_top(void)
 	/* Levels above have been closed by a RELEASE or a ROLLBACK TO */
 	slr_forget_levels(level + 1);
 
-	return (slr_nlevels > 0 && slr_levels[slr_nlevels - 1] == level);
+	return (slr_nlevels > 0 && slr_levels[slr_nlevels - 1].level == level);
 }
 
 /*
@@ -1737,7 +1757,18 @@ slr_release_savepoint(void)
 #if PG_VERSION_NUM < 110000
 		List       *options = NIL;
 		DefElem    *elem = NULL;
+#endif
 
+		/*
+		 * A SET TRANSACTION READ ONLY executed by a function or a DO block is
+		 * local to the subtransaction of the automatic savepoint.  Releasing it
+		 * would silently bring the transaction back to READ WRITE, so keep it,
+		 * the new savepoint is created above.
+		 */
+		if (XactReadOnly && !slr_levels[slr_nlevels - 1].readonly)
+			return;
+
+#if PG_VERSION_NUM < 110000
 		elog(DEBUG1, "RSL: releasing savepoint %s.", slr_savepoint_name);
 
 		elem = makeDefElem("savepoint_name",

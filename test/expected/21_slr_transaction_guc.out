@@ -37,8 +37,9 @@ SELECT id FROM slr_t ORDER BY id; -- must return 1 and 2
   2
 (2 rows)
 
-RELEASE "PgSLRAutoSvpt"; -- will fail, no automatic savepoint when READ ONLY
-ERROR:  savepoint "PgSLRAutoSvpt" does not exist
+RELEASE "PgSLRAutoSvpt"; -- there is one because of the INSERT
+INSERT INTO slr_t VALUES (3); -- will fail, must still be READ ONLY
+ERROR:  cannot execute INSERT in a read-only transaction
 ROLLBACK;
 BEGIN;
 SET transaction_read_only TO on;

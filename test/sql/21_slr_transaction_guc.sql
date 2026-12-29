@@ -19,7 +19,8 @@ BEGIN;
 INSERT INTO slr_t VALUES (2);
 SET transaction_read_only TO on;
 SELECT id FROM slr_t ORDER BY id; -- must return 1 and 2
-RELEASE "PgSLRAutoSvpt"; -- will fail, no automatic savepoint when READ ONLY
+RELEASE "PgSLRAutoSvpt"; -- there is one because of the INSERT
+INSERT INTO slr_t VALUES (3); -- will fail, must still be READ ONLY
 ROLLBACK;
 BEGIN;
 SET transaction_read_only TO on;
