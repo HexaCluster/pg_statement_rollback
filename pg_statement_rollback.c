@@ -395,9 +395,19 @@ slr_ProcessUtility(SLR_PROCESSUTILITY_PROTO)
 	{
 		VariableSetStmt *setstmt = (VariableSetStmt *) parsetree;
 
+		/*
+		 * The characteristics of the transaction can also be set through the
+		 * corresponding GUC.  The isolation level can't be changed inside a
+		 * subtransaction, and READ ONLY would only apply to the one of the
+		 * automatic savepoint: a ROLLBACK TO it, or its release by the client,
+		 * would silently bring the transaction back to READ WRITE.
+		 */
 		if (setstmt->name != NULL &&
 			(strcmp(setstmt->name, "TRANSACTION") == 0 ||
-			 strcmp(setstmt->name, "TRANSACTION SNAPSHOT") == 0))
+			 strcmp(setstmt->name, "TRANSACTION SNAPSHOT") == 0 ||
+			 pg_strcasecmp(setstmt->name, "transaction_isolation") == 0 ||
+			 pg_strcasecmp(setstmt->name, "transaction_read_only") == 0 ||
+			 pg_strcasecmp(setstmt->name, "transaction_deferrable") == 0))
 		{
 			ResourceOwner subxactowner = CurTransactionResourceOwner;
 			ResourceOwner portalowner = CurrentResourceOwner;
