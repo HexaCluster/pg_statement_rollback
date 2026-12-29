@@ -24,7 +24,8 @@ TESTS        = 01_slr_basic  \
 	       15_slr_sql_function \
 	       16_slr_function_ddl \
 	       17_slr_rule \
-	       18_slr_xact_state
+	       18_slr_xact_state \
+	       19_slr_savepoint_stack
 
 REGRESS      = $(patsubst test/sql/%.sql,%,$(TESTS))
 REGRESS_OPTS = --inputdir=test

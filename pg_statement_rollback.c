@@ -123,6 +123,11 @@ static void slr_register_restore(MemoryContext portalContext);
 void    slr_add_savepoint(void);
 void    slr_release_savepoint(void);
 static bool slr_savepoint_allowed(void);
+static bool slr_savepoint_on_top(void);
+static void slr_forget_levels(int level);
+static void slr_push_level(int level);
+static void slr_define_savepoint(void);
+static void slr_check_savepoint(void);
 static void slr_log(const char *kind);
 static void slr_chain_add_savepoint(void);
 bool slr_is_write_query(QueryDesc *queryDesc);
@@ -136,7 +141,6 @@ RTEPermissionInfo *localGetRTEPermissionInfo(List *rteperminfos, RangeTblEntry *
 static char    *slr_savepoint_name = NULL;
 static bool    slr_enabled        = true;
 static bool    slr_xact_opened    = false;
-static bool    slr_pending = false; /* Has an automatic savepoint been created? */
 static bool    slr_defered_save_resowner = false; /* has defered savepoint */
 static bool    slr_enable_writeonly = true; /* create savepoint only on write command
 					tag (INSERT/DELETE/UPDATE) and DDL */
@@ -150,6 +154,16 @@ static bool     slr_restore_pending = false; /* must CurrentResourceOwner be
 					restored at end of the statement? */
 static bool     slr_log_pending = false; /* and SAVEPOINT be logged? */
 static bool     slr_message_cb = false; /* is slr_message_end() registered? */
+static bool     slr_check_pending = false; /* must slr_message_end() create a
+					savepoint if there's none on top? */
+
+/*
+ * Nesting levels of the subtransactions opened by an automatic savepoint, in
+ * ascending order.  The other ones are the savepoints of the client.
+ */
+static int     *slr_levels = NULL;
+static int      slr_nlevels = 0;
+static int      slr_maxlevels = 0;
 
 /*
  * Resource owner and portal memory context saved by slr_ExecutorStart() for a
@@ -326,10 +340,12 @@ slr_ProcessUtility(SLR_PROCESSUTILITY_PROTO)
 #endif
 	bool release_add_savepoint = false;
 	bool add_savepoint = false;
-	bool released_by_client = false;
+	bool client_savepoint = false;
+	bool same_name = false;
+	bool release = false;
 	bool chain = false;
 	bool xact_begin = false;
-	bool rollback_to_client = false;
+	bool rollback_to = false;
 
 	/*
 	 * Generic detection of dumps (and, more generally, of read-only work)
@@ -364,8 +380,8 @@ slr_ProcessUtility(SLR_PROCESSUTILITY_PROTO)
 	 * backend.  PostgreSQL then applies its usual rules to the nested
 	 * command, which works or fails with a regular error.
 	 */
-	if (slr_pending && slr_savepoint_allowed() &&
-		dest->mydest != DestSPI && IsA(parsetree, VariableSetStmt))
+	if (IsA(parsetree, VariableSetStmt) && dest->mydest != DestSPI &&
+		slr_savepoint_allowed() && slr_savepoint_on_top())
 	{
 		VariableSetStmt *setstmt = (VariableSetStmt *) parsetree;
 
@@ -392,13 +408,10 @@ slr_ProcessUtility(SLR_PROCESSUTILITY_PROTO)
 			 * of its portal, which the release has moved under the
 			 * enclosing transaction.
 			 */
-			if (!slr_pending)
-			{
-				if (portalowner != subxactowner)
-					CurrentResourceOwner = portalowner;
+			if (portalowner != subxactowner)
+				CurrentResourceOwner = portalowner;
 
-				slr_register_restore(PortalContext);
-			}
+			slr_register_restore(PortalContext);
 		}
 	}
 
@@ -433,6 +446,7 @@ slr_ProcessUtility(SLR_PROCESSUTILITY_PROTO)
 				 * transaction is not opened anymore anyway. */
 				elog(DEBUG1, "RSL: mark the transaction as closed with PREPARE.");
 				slr_xact_opened = false;
+				slr_forget_levels(0);
 				break;
 			case TRANS_STMT_BEGIN:
 			case TRANS_STMT_START:
@@ -465,7 +479,7 @@ slr_ProcessUtility(SLR_PROCESSUTILITY_PROTO)
 				elog(DEBUG1, "RSL: mark the transaction as closed with ROLLBACK.");
 				slr_xact_opened = false;
 				/* any existing SAVEPOINT will automatically be released */
-				slr_pending = false;
+				slr_forget_levels(0);
 #if PG_VERSION_NUM >= 120000
 				/* AND CHAIN starts a new transaction, see below */
 				if ((stmt->kind == TRANS_STMT_COMMIT ||
@@ -498,10 +512,8 @@ slr_ProcessUtility(SLR_PROCESSUTILITY_PROTO)
 				* We will not issue the SAVEPOINT if the client is using the
 				* same SAVEPOINT name as our automatic SAVEPOINT/
 				*
-				* ROLLBACK TO a savepoint of the client is noted here too,
-				* see below after the execution of the command.  Nothing has
-				* to be done when the target is the automatic savepoint,
-				* ROLLBACK TO keeps it.
+				* ROLLBACK TO is noted here too, see below after the
+				* execution of the command.
 				*/
 #if PG_VERSION_NUM >= 110000
 				name = pstrdup(stmt->savepoint_name);
@@ -514,20 +526,27 @@ slr_ProcessUtility(SLR_PROCESSUTILITY_PROTO)
 						name = strVal(elem->arg);
 				}
 #endif
-				if (slr_enabled && name != NULL &&
-						strcmp(name, slr_savepoint_name) != 0)
+				same_name = (name != NULL &&
+								strcmp(name, slr_savepoint_name) == 0);
+				if (stmt->kind == TRANS_STMT_SAVEPOINT)
 				{
-					if (stmt->kind == TRANS_STMT_SAVEPOINT)
+					client_savepoint = true;
+					if (slr_enabled && name != NULL && !same_name)
 						add_savepoint = true;
-					else
-						rollback_to_client = true;
 				}
+				else if (slr_enabled)
+					rollback_to = true;
 				break;
 			case TRANS_STMT_RELEASE:
 				/*
-				 * Nothing to do on RELEASE SAVEPOINT call, unless the client
-				 * releases the automatic savepoint itself: it must not be
-				 * released a second time by the next statement.
+				 * The automatic savepoint created after the savepoint of the
+				 * client is released with it.  The one that is now on top is
+				 * older than the changes done since the client's savepoint, a
+				 * ROLLBACK TO it would discard them: replace it.
+				 *
+				 * If the client releases the automatic savepoint itself, the
+				 * next statement that needs one will create it, unless there's
+				 * an older one with the same consequences.
 				 */
 #if PG_VERSION_NUM >= 110000
 				name = stmt->savepoint_name;
@@ -540,9 +559,13 @@ slr_ProcessUtility(SLR_PROCESSUTILITY_PROTO)
 						name = strVal(elem->arg);
 				}
 #endif
-				if (slr_enabled && name != NULL &&
-						strcmp(name, slr_savepoint_name) == 0)
-					released_by_client = true;
+				same_name = (name != NULL &&
+								strcmp(name, slr_savepoint_name) == 0);
+				if (slr_enabled)
+				{
+					release = true;
+					add_savepoint = true;
+				}
 				break;
 			default:
 				elog(ERROR, "RSL: Unexpected transaction kind %d.", stmt->kind);
@@ -644,23 +667,28 @@ slr_ProcessUtility(SLR_PROCESSUTILITY_PROTO)
 	}
 
 	/*
-	 * ROLLBACK TO a savepoint of the client has destroyed all the savepoints
+	 * ROLLBACK TO a savepoint of the client destroys all the savepoints
 	 * defined after it, the automatic savepoint included.  A new one can not
 	 * be created here: the subtransaction is only restarted once this command
-	 * is finished.  Forget the automatic savepoint instead, so that the next
-	 * statement adds one on top of the client's savepoint without a release.
-	 * The release would find an automatic savepoint that is older than the
-	 * client's savepoint and release both.
+	 * is finished.  This is done before the next message of the client.
 	 */
-	if (rollback_to_client)
-		slr_pending = false;
+	if (rollback_to && slr_nest_executor_level == 0)
+	{
+		slr_check_pending = true;
+		slr_register_message_end();
+	}
 
 	/*
-	 * The client has released the automatic savepoint.  The next statement
-	 * that needs one creates it, without a release.
+	 * Even if the extension is disabled, remember that this level is used by
+	 * a savepoint of the client.  If it has the name of the automatic one it is
+	 * handled as such.
 	 */
-	if (released_by_client)
-		slr_pending = false;
+	if (client_savepoint)
+	{
+		slr_forget_levels(GetCurrentTransactionNestLevel());
+		if (same_name)
+			slr_push_level(GetCurrentTransactionNestLevel());
+	}
 
 	/* SPI calls are internal */
 	if (dest->mydest == DestSPI
@@ -724,7 +752,7 @@ slr_ProcessUtility(SLR_PROCESSUTILITY_PROTO)
 		/* And create a new one */
 		slr_add_savepoint();
 	}
-	/* Add an initial SAVEPOINT if we just opened a transaction */
+	/* Add a SAVEPOINT after a BEGIN, or a SAVEPOINT or RELEASE of the client */
 	else if (add_savepoint && !XactReadOnly && slr_savepoint_allowed())
 	{
 		elog( DEBUG1, "RSL: ProcessUtility add savepoint (slr_nest_executor_level %d, slr_planner_done %d).",
@@ -736,7 +764,7 @@ slr_ProcessUtility(SLR_PROCESSUTILITY_PROTO)
 		 */
 		slr_save_resowner();
 
-		/* make sure the transaction opening has been processed */
+		/* make sure the transaction command has been processed */
 		CommitTransactionCommand();
 		CommandCounterIncrement();
 
@@ -745,7 +773,25 @@ slr_ProcessUtility(SLR_PROCESSUTILITY_PROTO)
 		 * since utilities go straight from parsing to executor without a
 		 * planner stage.
 		 */
-		slr_add_savepoint();
+		if (!release)
+			slr_add_savepoint();
+		else
+		{
+			bool	on_top = slr_savepoint_on_top();
+
+			if (on_top)
+				slr_release_savepoint();
+			if (on_top || !same_name || slr_nlevels > 0)
+				slr_add_savepoint();
+			else
+			{
+				/* no savepoint is created, just repair the resowner */
+				CurrentResourceOwner = oldresowner;
+				oldresowner = NULL;
+				slr_register_restore(slrPortalContext);
+				slrPortalContext = NULL;
+			}
+		}
 
 		/* reset the flag to be extra safe */
 		add_savepoint = false;
@@ -1089,6 +1135,7 @@ slr_message_end(void *arg)
 	slr_message_cb = false;
 	slr_restore_resowner(NULL);
 	slr_chain_add_savepoint();
+	slr_check_savepoint();
 }
 
 /*
@@ -1099,8 +1146,6 @@ slr_message_end(void *arg)
 static void
 slr_chain_add_savepoint(void)
 {
-	MemoryContext oldcontext = CurrentMemoryContext;
-
 	if (!slr_chain_pending)
 		return;
 
@@ -1116,7 +1161,7 @@ slr_chain_add_savepoint(void)
 	 * No savepoint when a statement of the same query string has failed or
 	 * has defined a savepoint, and in a read only transaction.
 	 */
-	if (!slr_enabled || slr_pending || XactReadOnly ||
+	if (!slr_enabled || XactReadOnly ||
 		IsAbortedTransactionBlockState() ||
 		GetCurrentTransactionNestLevel() != 1)
 		return;
@@ -1124,18 +1169,72 @@ slr_chain_add_savepoint(void)
 	elog(DEBUG1, "RSL: adding savepoint %s after AND CHAIN.",
 		 slr_savepoint_name);
 
-	/* See slr_add_savepoint() about the memory context */
-	MemoryContextSwitchTo(CurTransactionContext);
-
-	DefineSavepoint(slr_savepoint_name);
-	CommitTransactionCommand();
-	CommandCounterIncrement();
-
-	MemoryContextSwitchTo(oldcontext);
-
-	slr_pending = true;
-
+	slr_define_savepoint();
 	slr_log("SAVEPOINT");
+}
+
+/*
+ * Called by slr_message_end() after a ROLLBACK TO, to create an automatic
+ * savepoint above the savepoint of the client.  Without it, if the next
+ * statement fails, a ROLLBACK TO the automatic savepoint would go back to an
+ * older one and destroy the savepoint of the client.
+ */
+static void
+slr_check_savepoint(void)
+{
+	if (!slr_check_pending)
+		return;
+
+	slr_check_pending = false;
+
+	if (!slr_savepoint_allowed() || XactReadOnly || slr_savepoint_on_top())
+		return;
+
+	slr_define_savepoint();
+	slr_log("SAVEPOINT");
+}
+
+/* Forget the automatic savepoints at the given nesting level and above */
+static void
+slr_forget_levels(int level)
+{
+	while (slr_nlevels > 0 && slr_levels[slr_nlevels - 1] >= level)
+		slr_nlevels--;
+}
+
+/* Remember that this nesting level has been opened by an automatic savepoint */
+static void
+slr_push_level(int level)
+{
+	slr_forget_levels(level);
+
+	if (slr_nlevels == slr_maxlevels)
+	{
+		int		newmax = (slr_maxlevels == 0) ? 16 : slr_maxlevels * 2;
+
+		if (slr_levels == NULL)
+			slr_levels = MemoryContextAlloc(TopMemoryContext, newmax * sizeof(int));
+		else
+			slr_levels = repalloc(slr_levels, newmax * sizeof(int));
+		slr_maxlevels = newmax;
+	}
+	slr_levels[slr_nlevels++] = level;
+}
+
+/*
+ * Is the current subtransaction an automatic savepoint?  If this is not the
+ * case it must not be released: ReleaseSavepoint() would search for an older
+ * one and release it with all the savepoints that the client has created since.
+ */
+static bool
+slr_savepoint_on_top(void)
+{
+	int		level = GetCurrentTransactionNestLevel();
+
+	/* Levels above have been closed by a RELEASE or a ROLLBACK TO */
+	slr_forget_levels(level + 1);
+
+	return (slr_nlevels > 0 && slr_levels[slr_nlevels - 1] == level);
 }
 
 /*
@@ -1217,6 +1316,63 @@ slr_savepoint_allowed(void)
 }
 
 /*
+ * Open the subtransaction of an automatic savepoint.  The caller is responsible
+ * for the resource owner.
+ */
+static void
+slr_define_savepoint(void)
+{
+	MemoryContext oldcontext = CurrentMemoryContext;
+
+	/*
+	 * PostgreSQL 18+ snapshots CurrentMemoryContext into the new
+	 * subtransaction's priorContext at AtSubStart_Memory() time, and
+	 * AtSubCleanup_Memory() switches back to it when the
+	 * subtransaction is cleaned up after an abort (error followed by
+	 * ROLLBACK TO).  We are called with a per-portal memory context
+	 * current, and that portal (and its context) dies at the end of
+	 * the current statement -- long before our automatic savepoint's
+	 * subtransaction does.  If the subtransaction is later aborted
+	 * and cleaned up, core would switch CurrentMemoryContext to the
+	 * freed portal context: undefined behavior on any build, and on
+	 * --enable-cassert builds it manifests as
+	 * Assert(context != CurrentMemoryContext) failing in mcxt.c when
+	 * the recycled pointer collides with a context being deleted.
+	 *
+	 * Create the subtransaction with the (parent's) transaction-
+	 * lifetime CurTransactionContext current instead, so that
+	 * priorContext refers to a context that is guaranteed to outlive
+	 * the subtransaction.  This matches what AtSubCleanup_Memory()
+	 * switched to implicitly on PostgreSQL 17 and older
+	 * (s->parent->curTransactionContext).  The portal context is
+	 * restored below, after the savepoint machinery has run.
+	 */
+	MemoryContextSwitchTo(CurTransactionContext);
+
+	/* Define savepoint */
+	DefineSavepoint(slr_savepoint_name);
+	elog(DEBUG1, "RSL: CommitTransactionCommand.");
+	CommitTransactionCommand();
+	elog(DEBUG1, "RSL: CommandCounterIncrement.");
+	CommandCounterIncrement();
+
+	/*
+	 * DefineSavepoint()/CommitTransactionCommand() start and commit a
+	 * subtransaction, which as a side effect switches
+	 * CurrentMemoryContext away from the portal's own context (to
+	 * CurTransactionContext).  We must switch it back before returning,
+	 * otherwise PortalRunMulti()'s cleanup will later find
+	 * portal->portalContext != CurrentMemoryContext and, on a
+	 * --enable-cassert build, trip
+	 * Assert(portal->portalContext == CurrentMemoryContext) in
+	 * pquery.c, crashing the backend.
+	 */
+	MemoryContextSwitchTo(oldcontext);
+
+	slr_push_level(GetCurrentTransactionNestLevel());
+}
+
+/*
  * This function save the current resowner, that'll be overriden by
  * DefineSavepoint)
  */
@@ -1248,54 +1404,9 @@ slr_add_savepoint(void)
 
 	if (slr_savepoint_allowed())
 	{
-		MemoryContext oldcontext = CurrentMemoryContext;
-
 		elog(DEBUG1, "RSL: adding savepoint %s.", slr_savepoint_name);
 
-		/*
-		 * PostgreSQL 18+ snapshots CurrentMemoryContext into the new
-		 * subtransaction's priorContext at AtSubStart_Memory() time, and
-		 * AtSubCleanup_Memory() switches back to it when the
-		 * subtransaction is cleaned up after an abort (error followed by
-		 * ROLLBACK TO).  We are called with a per-portal memory context
-		 * current, and that portal (and its context) dies at the end of
-		 * the current statement -- long before our automatic savepoint's
-		 * subtransaction does.  If the subtransaction is later aborted
-		 * and cleaned up, core would switch CurrentMemoryContext to the
-		 * freed portal context: undefined behavior on any build, and on
-		 * --enable-cassert builds it manifests as
-		 * Assert(context != CurrentMemoryContext) failing in mcxt.c when
-		 * the recycled pointer collides with a context being deleted.
-		 *
-		 * Create the subtransaction with the (parent's) transaction-
-		 * lifetime CurTransactionContext current instead, so that
-		 * priorContext refers to a context that is guaranteed to outlive
-		 * the subtransaction.  This matches what AtSubCleanup_Memory()
-		 * switched to implicitly on PostgreSQL 17 and older
-		 * (s->parent->curTransactionContext).  The portal context is
-		 * restored below, after the savepoint machinery has run.
-		 */
-		MemoryContextSwitchTo(CurTransactionContext);
-
-		/* Define savepoint */
-		DefineSavepoint(slr_savepoint_name);
-		elog(DEBUG1, "RSL: CommitTransactionCommand.");
-		CommitTransactionCommand();
-		elog(DEBUG1, "RSL: CommandCounterIncrement.");
-		CommandCounterIncrement();
-
-		/*
-		 * DefineSavepoint()/CommitTransactionCommand() start and commit a
-		 * subtransaction, which as a side effect switches
-		 * CurrentMemoryContext away from the portal's own context (to
-		 * CurTransactionContext).  We must switch it back before returning,
-		 * otherwise PortalRunMulti()'s cleanup will later find
-		 * portal->portalContext != CurrentMemoryContext and, on a
-		 * --enable-cassert build, trip
-		 * Assert(portal->portalContext == CurrentMemoryContext) in
-		 * pquery.c, crashing the backend.
-		 */
-		MemoryContextSwitchTo(oldcontext);
+		slr_define_savepoint();
 
 		/* Put back the resowner we previously saved until the end */
 		if (oldresowner == NULL)
@@ -1310,8 +1421,6 @@ slr_add_savepoint(void)
 		slr_log_pending = true;
 		slr_register_restore(slrPortalContext);
 		slrPortalContext = NULL;
-
-		slr_pending = true;
 	}
 }
 
@@ -1324,7 +1433,7 @@ slr_release_savepoint(void)
 {
 	Assert(slr_nest_executor_level == 0);
 
-	if (slr_pending && slr_savepoint_allowed())
+	if (slr_savepoint_allowed() && slr_savepoint_on_top())
 	{
 		MemoryContext oldcontext = CurrentMemoryContext;
 #if PG_VERSION_NUM < 110000
@@ -1360,7 +1469,7 @@ slr_release_savepoint(void)
 		 */
 		MemoryContextSwitchTo(oldcontext);
 
-		slr_pending = false;
+		slr_nlevels--;
 
 		/* Manually log the order if needed */
 		slr_log("RELEASE");

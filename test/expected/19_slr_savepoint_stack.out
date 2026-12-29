@@ -1,0 +1,113 @@
+\set VERBOSITY terse
+\set ECHO all
+LOAD 'pg_statement_rollback.so';
+SET pg_statement_rollback.enabled = 1;
+CREATE TABLE slr_t(id integer PRIMARY KEY);
+INSERT INTO slr_t VALUES (1);
+-- Changes done before the RELEASE of a client savepoint must be preserved
+BEGIN;
+INSERT INTO slr_t VALUES (120);
+SAVEPOINT s1;
+INSERT INTO slr_t VALUES (121);
+SAVEPOINT s2;
+INSERT INTO slr_t VALUES (122);
+RELEASE s1;
+INSERT INTO slr_t VALUES (1); -- will fail
+ERROR:  duplicate key value violates unique constraint "slr_t_pkey"
+ROLLBACK TO "PgSLRAutoSvpt";
+SELECT id FROM slr_t ORDER BY id; -- must return 1, 120, 121 and 122
+ id  
+-----
+   1
+ 120
+ 121
+ 122
+(4 rows)
+
+ROLLBACK;
+-- Same with the automatic savepoint above a client savepoint
+BEGIN;
+SAVEPOINT s1;
+INSERT INTO slr_t VALUES (130);
+RELEASE "PgSLRAutoSvpt";
+SELECT 1/0; -- will fail
+ERROR:  division by zero
+ROLLBACK TO "PgSLRAutoSvpt";
+SELECT id FROM slr_t ORDER BY id; -- must return 1 and 130
+ id  
+-----
+   1
+ 130
+(2 rows)
+
+ROLLBACK TO s1;
+SELECT id FROM slr_t ORDER BY id; -- must return 1
+ id 
+----
+  1
+(1 row)
+
+ROLLBACK;
+-- First statement failing after a ROLLBACK TO a client savepoint
+BEGIN;
+INSERT INTO slr_t VALUES (110);
+SAVEPOINT s1;
+INSERT INTO slr_t VALUES (111);
+ROLLBACK TO s1;
+INSERT INTO slr_t VALUES (1); -- will fail
+ERROR:  duplicate key value violates unique constraint "slr_t_pkey"
+ROLLBACK TO "PgSLRAutoSvpt";
+ROLLBACK TO s1;
+SELECT id FROM slr_t ORDER BY id; -- must return 1 and 110
+ id  
+-----
+   1
+ 110
+(2 rows)
+
+ROLLBACK;
+-- Savepoints of the client changed while the extension is disabled
+BEGIN;
+INSERT INTO slr_t VALUES (160);
+SET pg_statement_rollback.enabled TO off;
+SAVEPOINT s1;
+INSERT INTO slr_t VALUES (161);
+SET pg_statement_rollback.enabled TO on;
+INSERT INTO slr_t VALUES (162);
+ROLLBACK TO s1;
+SELECT id FROM slr_t ORDER BY id; -- must return 1 and 160
+ id  
+-----
+   1
+ 160
+(2 rows)
+
+ROLLBACK;
+-- The number of open savepoints must not grow
+SET log_min_duration_statement TO -1;
+SET log_duration TO off;
+SET log_statement TO 'all';
+SET client_min_messages TO LOG;
+BEGIN;
+LOG:  statement: BEGIN;
+LOG:  statement: SAVEPOINT PgSLRAutoSvpt; /* automatic savepoint */
+SAVEPOINT s1;
+LOG:  statement: SAVEPOINT s1;
+LOG:  statement: SAVEPOINT PgSLRAutoSvpt; /* automatic savepoint */
+ROLLBACK TO s1;
+LOG:  statement: ROLLBACK TO s1;
+LOG:  statement: SAVEPOINT PgSLRAutoSvpt; /* automatic savepoint */
+RELEASE s1;
+LOG:  statement: RELEASE s1;
+LOG:  statement: RELEASE PgSLRAutoSvpt; /* automatic savepoint */
+LOG:  statement: SAVEPOINT PgSLRAutoSvpt; /* automatic savepoint */
+INSERT INTO slr_t VALUES (170);
+LOG:  statement: INSERT INTO slr_t VALUES (170);
+LOG:  statement: RELEASE PgSLRAutoSvpt; /* automatic savepoint */
+LOG:  statement: SAVEPOINT PgSLRAutoSvpt; /* automatic savepoint */
+ROLLBACK;
+LOG:  statement: ROLLBACK;
+RESET client_min_messages;
+LOG:  statement: RESET client_min_messages;
+RESET log_statement;
+DROP TABLE slr_t;
