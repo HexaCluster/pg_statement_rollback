@@ -14,6 +14,7 @@
 
 #include "access/parallel.h"
 #include "access/xact.h"
+#include "catalog/objectaccess.h"
 #include "commands/portalcmds.h"
 #include "executor/executor.h"
 #include "nodes/makefuncs.h"
@@ -94,6 +95,7 @@ static ExecutorRun_hook_type prev_ExecutorRun = NULL;
 static ExecutorEnd_hook_type prev_ExecutorEnd = NULL;
 static ExecutorFinish_hook_type prev_ExecutorFinish = NULL;
 static ProcessUtility_hook_type prev_ProcessUtility = NULL;
+static object_access_hook_type prev_object_access = NULL;
 
 /* Functions used with hooks */
 static void slr_ExecutorStart(QueryDesc *queryDesc, int eflags);
@@ -111,6 +113,8 @@ static void slr_ExecutorRun(QueryDesc *queryDesc, ScanDirection direction,
 static void slr_ExecutorFinish(QueryDesc *queryDesc);
 static void slr_ProcessUtility(SLR_PROCESSUTILITY_PROTO);
 static PlannedStmt* slr_planner(SLR_PLANNERHOOK_PROTO);
+static void slr_object_access(ObjectAccessType access, Oid classId,
+				Oid objectId, int subId, void *arg);
 
 /* Functions */
 void	_PG_init(void);
@@ -125,6 +129,7 @@ void    slr_release_savepoint(void);
 static bool slr_savepoint_allowed(void);
 static bool slr_savepoint_on_top(void);
 static bool slr_nothing_to_lose(void);
+static bool slr_has_written(void);
 static bool slr_set_requires_release(VariableSetStmt *stmt);
 static void slr_forget_levels(int level);
 static void slr_push_level(int level);
@@ -225,6 +230,8 @@ _PG_init(void)
 	ExecutorFinish_hook = slr_ExecutorFinish;
 	prev_ProcessUtility = ProcessUtility_hook;
 	ProcessUtility_hook = slr_ProcessUtility;
+	prev_object_access = object_access_hook;
+	object_access_hook = slr_object_access;
 
 	/* Used to know when the transaction of a COMMIT AND CHAIN is terminated */
 	RegisterXactCallback(slr_xact_callback, NULL);
@@ -291,6 +298,7 @@ _PG_fini(void)
 	ExecutorFinish_hook = prev_ExecutorFinish;
 	ExecutorEnd_hook = prev_ExecutorEnd;
 	ProcessUtility_hook = prev_ProcessUtility;
+	object_access_hook = prev_object_access;
 	UnregisterXactCallback(slr_xact_callback, NULL);
 }
 
@@ -1018,7 +1026,7 @@ slr_ExecutorRun(QueryDesc *queryDesc, ScanDirection direction,
 		slr_enabled && slr_xact_opened && !slr_nothing_to_lose())
 	{
 		if (slr_defered_save_resowner || !slr_enable_writeonly ||
-			slr_is_write_query(queryDesc))
+			slr_is_write_query(queryDesc) || slr_has_written())
 		{
 			SlrSavedOwner *saved = slr_find_saved_owner(queryDesc);
 
@@ -1270,7 +1278,7 @@ slr_defered_savepoint(void)
 {
 	SlrSavedOwner *saved;
 
-	if (!slr_defered_save_resowner)
+	if (!slr_defered_save_resowner && !slr_has_written())
 		return;
 
 	slr_defered_save_resowner = false;
@@ -1406,6 +1414,39 @@ static bool
 slr_nothing_to_lose(void)
 {
 	return (XactReadOnly && !TransactionIdIsValid(GetTopTransactionIdIfAny()));
+}
+
+/*
+ * Has something been written since the creation of the automatic savepoint?
+ *
+ * The functions written in C can write without any call to the executor or to
+ * ProcessUtility, the large object ones for example.  But a write can't be done
+ * without a transaction id, and the subtransaction of the automatic savepoint
+ * gets its own one at this moment.
+ */
+static bool
+slr_has_written(void)
+{
+	return (slr_savepoint_on_top() &&
+			TransactionIdIsValid(GetCurrentTransactionIdIfAny()));
+}
+
+/*
+ * object_access hook: detect the functions that the client calls directly with
+ * a function call message (fastpath), this is what the large object API of the
+ * drivers does.  No other hook is called when they are written in C.  Have
+ * slr_message_end() called after the execution to look at what they have done.
+ */
+static void
+slr_object_access(ObjectAccessType access, Oid classId, Oid objectId,
+				int subId, void *arg)
+{
+	if (prev_object_access)
+		prev_object_access(access, classId, objectId, subId, arg);
+
+	if (access == OAT_FUNCTION_EXECUTE && ActivePortal == NULL &&
+		slr_nest_executor_level == 0 && slr_enabled && slr_xact_opened)
+		slr_register_message_end();
 }
 
 /* Value given to a SET command, NULL if there's none (DEFAULT or RESET) */

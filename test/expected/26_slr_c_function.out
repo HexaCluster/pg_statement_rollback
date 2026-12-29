@@ -1,0 +1,100 @@
+\set VERBOSITY terse
+\set ECHO all
+LOAD 'pg_statement_rollback.so';
+SET pg_statement_rollback.enabled = 1;
+CREATE TABLE slr_t(id integer PRIMARY KEY);
+INSERT INTO slr_t VALUES (1);
+-- Function written in C that writes directly
+BEGIN;
+SELECT lo_from_bytea(424242, 'slr');
+ lo_from_bytea 
+---------------
+        424242
+(1 row)
+
+SELECT 1/0; -- will fail
+ERROR:  division by zero
+ROLLBACK TO "PgSLRAutoSvpt";
+SELECT lo_get(424242); -- must exist
+  lo_get  
+----------
+ \x736c72
+(1 row)
+
+SELECT lo_put(424242, 3, 'ok');
+ lo_put 
+--------
+ 
+(1 row)
+
+INSERT INTO slr_t VALUES (1); -- will fail
+ERROR:  duplicate key value violates unique constraint "slr_t_pkey"
+ROLLBACK TO "PgSLRAutoSvpt";
+SELECT convert_from(lo_get(424242), 'UTF8'); -- must return slrok
+ convert_from 
+--------------
+ slrok
+(1 row)
+
+ROLLBACK;
+-- Function call messages of the protocol, used by lo_import of libpq
+BEGIN;
+\lo_import /dev/null
+\set loid :LASTOID
+SELECT 1/0; -- will fail
+ERROR:  division by zero
+ROLLBACK TO "PgSLRAutoSvpt";
+SELECT count(*) FROM pg_largeobject_metadata WHERE oid = :loid; -- must return 1
+ count 
+-------
+     1
+(1 row)
+
+\lo_unlink :loid
+SELECT 1/0; -- will fail
+ERROR:  division by zero
+ROLLBACK TO "PgSLRAutoSvpt";
+SELECT count(*) FROM pg_largeobject_metadata WHERE oid = :loid; -- must return 0
+ count 
+-------
+     0
+(1 row)
+
+ROLLBACK;
+-- No savepoint after a C function that doesn't write
+SET log_min_duration_statement TO -1;
+SET log_duration TO off;
+SET log_statement TO 'all';
+SET client_min_messages TO LOG;
+BEGIN;
+LOG:  statement: BEGIN;
+LOG:  statement: SAVEPOINT PgSLRAutoSvpt; /* automatic savepoint */
+SELECT lower('A');
+LOG:  statement: SELECT lower('A');
+ lower 
+-------
+ a
+(1 row)
+
+SELECT lo_from_bytea(424242, 'slr');
+LOG:  statement: SELECT lo_from_bytea(424242, 'slr');
+LOG:  statement: RELEASE PgSLRAutoSvpt; /* automatic savepoint */
+LOG:  statement: SAVEPOINT PgSLRAutoSvpt; /* automatic savepoint */
+ lo_from_bytea 
+---------------
+        424242
+(1 row)
+
+SELECT lower('A');
+LOG:  statement: SELECT lower('A');
+ lower 
+-------
+ a
+(1 row)
+
+ROLLBACK;
+LOG:  statement: ROLLBACK;
+RESET client_min_messages;
+LOG:  statement: RESET client_min_messages;
+RESET log_statement;
+DROP TABLE slr_t;

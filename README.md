@@ -134,14 +134,16 @@ the on disk scan of pg_subtrans.
 Call to CTE or functions with nested write statements are detected and the
 automatic savepoint is executed after the execution of the main statement. 
 
-You can disable this feature by setting this directive to off. For example
-if you are calling custom C functions that are writing directly into tables
-that are not detected as write statements.
+Functions written in C that are writing directly, like the large object
+functions, are also detected, including when they are called by the driver
+with a function call message.
 
-This also applies to the PostgreSQL functions written in C like the large
-object functions, for example `SELECT lo_from_bytea(0, 'data')`. With the
-default setting their writes are lost if the next statement fails and is
-rolled back to the automatic savepoint.
+What is done by a function without writing anything is not detected, for
+example `SELECT set_config('work_mem', '8MB', false)`, `SELECT pg_notify('c', '')`
+or `SELECT pg_advisory_xact_lock(1)`. This is lost if the next statement fails
+and is rolled back to the automatic savepoint. If this is a problem you can
+disable this feature by setting this directive to off, an automatic savepoint
+is then issued after each SELECT.
 
 
 ### [Use of the extension](#use-of-the-extension)
