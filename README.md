@@ -171,6 +171,26 @@ at end of the file.
 
 See files in test/sql/ for some examples of use.
 
+#### Exporting a snapshot
+
+With the extension enabled, a read write transaction always runs inside the
+subtransaction of the automatic savepoint. PostgreSQL does not allow
+`pg_export_snapshot()` in a subtransaction, so the function fails there with:
+
+    ERROR:  cannot export a snapshot from a subtransaction
+
+To export a snapshot use a read only transaction, where no automatic savepoint
+is created:
+
+    BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY;
+    SELECT pg_export_snapshot();
+
+or disable the extension in the session before the transaction starts:
+
+    SET pg_statement_rollback.enabled TO off;
+
+pg_dump is not concerned, it sets its transaction read only.
+
 
 ### [Performances](performances)
 
