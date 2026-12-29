@@ -119,6 +119,7 @@ void    slr_save_resowner(void);
 void    slr_restore_resowner(void);
 void    slr_add_savepoint(void);
 void    slr_release_savepoint(void);
+static bool slr_savepoint_allowed(void);
 static void slr_log(const char *kind);
 static void slr_chain_add_savepoint(void *arg);
 static void slr_reset_resowner(void *arg);
@@ -324,6 +325,7 @@ slr_ProcessUtility(SLR_PROCESSUTILITY_PROTO)
 	bool add_savepoint = false;
 	bool released_by_client = false;
 	bool chain = false;
+	bool xact_begin = false;
 	bool rollback_to_client = false;
 
 	/*
@@ -359,7 +361,7 @@ slr_ProcessUtility(SLR_PROCESSUTILITY_PROTO)
 	 * backend.  PostgreSQL then applies its usual rules to the nested
 	 * command, which works or fails with a regular error.
 	 */
-	if (slr_enabled && slr_pending && slr_nest_executor_level == 0 &&
+	if (slr_pending && slr_savepoint_allowed() &&
 		dest->mydest != DestSPI && IsA(parsetree, VariableSetStmt))
 	{
 		VariableSetStmt *setstmt = (VariableSetStmt *) parsetree;
@@ -460,13 +462,21 @@ slr_ProcessUtility(SLR_PROCESSUTILITY_PROTO)
 				if (slr_enabled && slr_nest_executor_level == 0 && !slr_xact_opened)
 					add_savepoint = true;
 
-				/* mark the transaction as opened in all cases */
-				elog(DEBUG1, "RSL: mark the transaction as opened with BEGIN/START.");
-				slr_xact_opened = true;
+				/*
+				 * mark the transaction as opened in all cases, but only once
+				 * the command has succeeded.  For example the isolation level
+				 * can be refused and there's no transaction in this case.
+				 */
+				xact_begin = true;
 				break;
-			case TRANS_STMT_COMMIT:
 			case TRANS_STMT_COMMIT_PREPARED:
 			case TRANS_STMT_ROLLBACK_PREPARED:
+				/*
+				 * Not allowed in a transaction block.  If there's one it is
+				 * still opened after the error.
+				 */
+				break;
+			case TRANS_STMT_COMMIT:
 			case TRANS_STMT_ROLLBACK:
 				elog(DEBUG1, "RSL: mark the transaction as closed with ROLLBACK.");
 				slr_xact_opened = false;
@@ -606,6 +616,12 @@ slr_ProcessUtility(SLR_PROCESSUTILITY_PROTO)
 	}
 	PG_END_TRY();
 
+	if (xact_begin)
+	{
+		elog(DEBUG1, "RSL: mark the transaction as opened with BEGIN/START.");
+		slr_xact_opened = true;
+	}
+
 	/*
 	 * COMMIT AND CHAIN and ROLLBACK AND CHAIN start a new transaction, which
 	 * needs its initial savepoint like one opened with BEGIN.  The current
@@ -731,7 +747,7 @@ slr_ProcessUtility(SLR_PROCESSUTILITY_PROTO)
 		slr_add_savepoint();
 	}
 	/* Add an initial SAVEPOINT if we just opened a transaction */
-	else if (add_savepoint && !XactReadOnly)
+	else if (add_savepoint && !XactReadOnly && slr_savepoint_allowed())
 	{
 		elog( DEBUG1, "RSL: ProcessUtility add savepoint (slr_nest_executor_level %d, slr_planner_done %d).",
 				slr_nest_executor_level, slr_planner_done);
@@ -990,9 +1006,10 @@ slr_ExecutorEnd(QueryDesc *queryDesc)
 			 * for example when the extension has been enabled by the query
 			 * itself: no savepoint is created then.  Neither when the
 			 * transaction is over, a portal can be dropped by COMMIT or
-			 * ROLLBACK.
+			 * ROLLBACK, or when it is aborted, a suspended portal can still
+			 * be closed by the client.
 			 */
-			if (saved != NULL && slr_xact_opened)
+			if (saved != NULL && slr_savepoint_allowed())
 			{
 				oldresowner = saved->resowner;
 				slrPortalContext = saved->portalContext;
@@ -1182,6 +1199,18 @@ slr_register_reset_resowner(MemoryContext context)
 }
 
 /*
+ * Automatic savepoints can only be used by a top level statement of a valid
+ * transaction block.  PostgreSQL terminates the session with a FATAL error if a
+ * savepoint is defined or released in any other state.
+ */
+static bool
+slr_savepoint_allowed(void)
+{
+	return (slr_enabled && slr_xact_opened && slr_nest_executor_level == 0 &&
+			IsTransactionBlock() && !IsAbortedTransactionBlockState());
+}
+
+/*
  * This function save the current resowner, that'll be overriden by
  * DefineSavepoint)
  */
@@ -1191,7 +1220,7 @@ slr_save_resowner(void)
 	Assert(oldresowner == NULL);
 	Assert(slr_nest_executor_level == 0);
 
-	if (slr_enabled && slr_xact_opened)
+	if (slr_savepoint_allowed())
 	{
 		oldresowner = CurrentResourceOwner;
 		elog(DEBUG1, "RSL: Saving the Resource owner.");
@@ -1213,7 +1242,7 @@ slr_add_savepoint(void)
 {
 	Assert(slr_nest_executor_level == 0);
 
-	if (slr_enabled && slr_xact_opened)
+	if (slr_savepoint_allowed())
 	{
 		MemoryContextCallback *slr_cb = NULL;
 		MemoryContext oldcontext = CurrentMemoryContext;
@@ -1304,7 +1333,7 @@ slr_release_savepoint(void)
 {
 	Assert(slr_nest_executor_level == 0);
 
-	if (slr_enabled && slr_xact_opened && slr_pending)
+	if (slr_pending && slr_savepoint_allowed())
 	{
 		MemoryContext oldcontext = CurrentMemoryContext;
 #if PG_VERSION_NUM < 110000

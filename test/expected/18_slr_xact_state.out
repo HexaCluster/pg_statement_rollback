@@ -1,0 +1,49 @@
+\set VERBOSITY terse
+\set ECHO all
+LOAD 'pg_statement_rollback.so';
+SET pg_statement_rollback.enabled = 1;
+CREATE TABLE slr_t(id integer PRIMARY KEY);
+INSERT INTO slr_t VALUES (1);
+-- A BEGIN that fails must not be seen as an open transaction
+INSERT INTO slr_t SELECT 9 WHERE false\; BEGIN ISOLATION LEVEL SERIALIZABLE; -- will fail
+ERROR:  SET TRANSACTION ISOLATION LEVEL must be called before any query
+INSERT INTO slr_t VALUES (2);
+BEGIN;
+SELECT 1/0; -- will fail
+ERROR:  division by zero
+ROLLBACK TO "PgSLRAutoSvpt";
+SELECT id FROM slr_t ORDER BY id; -- must return 1 and 2
+ id 
+----
+  1
+  2
+(2 rows)
+
+COMMIT;
+-- The transaction is still open after the failure of these commands
+BEGIN;
+COMMIT PREPARED 'slr'; -- will fail
+ERROR:  COMMIT PREPARED cannot run inside a transaction block
+ROLLBACK TO "PgSLRAutoSvpt";
+INSERT INTO slr_t VALUES (3);
+INSERT INTO slr_t VALUES (1); -- will fail
+ERROR:  duplicate key value violates unique constraint "slr_t_pkey"
+ROLLBACK TO "PgSLRAutoSvpt";
+ROLLBACK PREPARED 'slr'; -- will fail
+ERROR:  ROLLBACK PREPARED cannot run inside a transaction block
+ROLLBACK TO "PgSLRAutoSvpt";
+INSERT INTO slr_t VALUES (4);
+INSERT INTO slr_t VALUES (1); -- will fail
+ERROR:  duplicate key value violates unique constraint "slr_t_pkey"
+ROLLBACK TO "PgSLRAutoSvpt";
+SELECT id FROM slr_t ORDER BY id; -- must return 1, 2, 3 and 4
+ id 
+----
+  1
+  2
+  3
+  4
+(4 rows)
+
+ROLLBACK;
+DROP TABLE slr_t;
