@@ -116,14 +116,15 @@ static void disable_differed_slr(ErrorData *edata);
 void	_PG_init(void);
 void	_PG_fini(void);
 void    slr_save_resowner(void);
-void    slr_restore_resowner(void);
+static void slr_restore_resowner(void *arg);
+static void slr_message_end(void *arg);
+static void slr_register_message_end(void);
+static void slr_register_restore(MemoryContext portalContext);
 void    slr_add_savepoint(void);
 void    slr_release_savepoint(void);
 static bool slr_savepoint_allowed(void);
 static void slr_log(const char *kind);
-static void slr_chain_add_savepoint(void *arg);
-static void slr_reset_resowner(void *arg);
-static void slr_register_reset_resowner(MemoryContext context);
+static void slr_chain_add_savepoint(void);
 bool slr_is_write_query(QueryDesc *queryDesc);
 static bool slr_has_more_queries(void *stmt);
 
@@ -143,10 +144,12 @@ static int      slr_nest_executor_level = 0;
 static bool     slr_planner_done = false;
 static int      slr_nest_planner_level = 0;
 static ResourceOwner oldresowner = NULL;
-static ResourceOwner newresowner = NULL;
 static MemoryContext slrPortalContext = NULL;
 static bool     slr_chain_pending = false; /* AND CHAIN, savepoint to create */
-static bool     slr_released_in_portal = false; /* savepoint released alone */
+static bool     slr_restore_pending = false; /* must CurrentResourceOwner be
+					restored at end of the statement? */
+static bool     slr_log_pending = false; /* and SAVEPOINT be logged? */
+static bool     slr_message_cb = false; /* is slr_message_end() registered? */
 
 /*
  * Resource owner and portal memory context saved by slr_ExecutorStart() for a
@@ -381,18 +384,9 @@ slr_ProcessUtility(SLR_PROCESSUTILITY_PROTO)
 			 * The release above has deleted the resource owner of the
 			 * automatic savepoint, and PortalRun() saved a pointer to it
 			 * when it started this statement: it puts that pointer back
-			 * in CurrentResourceOwner once the statement is done.  The
-			 * next statement would then use a resource owner that no
-			 * longer exists.  Here no savepoint is created afterwards, so
-			 * nothing else repairs it.
-			 *
-			 * Register a callback that installs the resource owner of the
-			 * enclosing transaction once PortalRun() has returned.  The
-			 * portal memory context, used by slr_add_savepoint(), is not
-			 * enough: with the extended query protocol the portal is still
-			 * there when the next Parse message is processed.  The message
-			 * memory context is reset before each protocol message, so the
-			 * callback is registered on both and runs once.
+			 * in CurrentResourceOwner once the statement is done.  Here no
+			 * savepoint is created afterwards, so ask for the restore, see
+			 * slr_register_restore().
 			 *
 			 * The statement itself keeps running with the resource owner
 			 * of its portal, which the release has moved under the
@@ -403,17 +397,7 @@ slr_ProcessUtility(SLR_PROCESSUTILITY_PROTO)
 				if (portalowner != subxactowner)
 					CurrentResourceOwner = portalowner;
 
-				/*
-				 * A portal created before this statement can still hold
-				 * the callback of slr_add_savepoint(), with the released
-				 * resource owner as the one to restore.
-				 */
-				if (newresowner == subxactowner)
-					newresowner = NULL;
-
-				slr_register_reset_resowner(PortalContext);
-				slr_register_reset_resowner(MessageContext);
-				slr_released_in_portal = true;
+				slr_register_restore(PortalContext);
 			}
 		}
 	}
@@ -634,13 +618,7 @@ slr_ProcessUtility(SLR_PROCESSUTILITY_PROTO)
 	 */
 	if (chain && MessageContext != NULL)
 	{
-		MemoryContextCallback *slr_cb;
-
-		slr_cb = MemoryContextAlloc(MessageContext,
-									sizeof(MemoryContextCallback));
-		slr_cb->arg = NULL;
-		slr_cb->func = slr_chain_add_savepoint;
-		MemoryContextRegisterResetCallback(MessageContext, slr_cb);
+		slr_register_message_end();
 		slr_chain_pending = true;
 	}
 
@@ -1031,31 +1009,95 @@ slr_ExecutorEnd(QueryDesc *queryDesc)
 }
 
 /*
- * This function set the current resowner to the one that has been created by
- * DefineSavepoint(), after it has been overriden by slr_save_resowner')
+ * Creating or releasing a savepoint changes the current resource owner, and it
+ * deletes the one of the released savepoint.  The end of the statement must be
+ * executed with the former one, and PortalRun() puts back the one it has saved
+ * when it returns, which may not exist anymore.  Ask for the restore of the
+ * resource owner of the current (sub)transaction once all of that is done.
+ *
+ * There's no hook to do that so we rely on two memory context callbacks, the
+ * first one to be called does the work:
+ *
+ * - the portal memory context, deleted at the end of the statement with the
+ *   simple query protocol.
+ * - the message memory context, reset before the next message of the client is
+ *   read.  With the extended query protocol the portal is still there when the
+ *   next message is processed, and until the client closes it if it is named.
  */
-void
-slr_restore_resowner(void)
+static void
+slr_register_restore(MemoryContext portalContext)
 {
-	Assert(slr_nest_executor_level == 0);
-
-	if (slr_enabled && slr_xact_opened && newresowner != NULL)
+	if (portalContext != NULL)
 	{
-		CurrentResourceOwner = newresowner;
-		newresowner = NULL;
+		MemoryContextCallback *slr_cb;
 
-		elog(DEBUG1, "RSL: restoring Resource owner.");
-		slr_log("SAVEPOINT");
+		slr_cb = MemoryContextAlloc(portalContext, sizeof(MemoryContextCallback));
+		slr_cb->arg = NULL;
+		slr_cb->func = slr_restore_resowner;
+		MemoryContextRegisterResetCallback(portalContext, slr_cb);
 	}
+
+	slr_register_message_end();
+	slr_restore_pending = true;
 }
 
 /*
- * Message memory context callback: create the initial savepoint of a
+ * The resource owner is not saved anywhere, it could have been deleted since:
+ * always take the one of the current (sub)transaction.
+ */
+static void
+slr_restore_resowner(void *arg)
+{
+	bool		log = slr_log_pending;
+
+	if (!slr_restore_pending)
+		return;
+
+	slr_restore_pending = false;
+	slr_log_pending = false;
+
+	if (CurTransactionResourceOwner != NULL)
+	{
+		CurrentResourceOwner = CurTransactionResourceOwner;
+		elog(DEBUG1, "RSL: restoring Resource owner.");
+	}
+
+	if (log && slr_enabled && slr_xact_opened)
+		slr_log("SAVEPOINT");
+}
+
+/* Have slr_message_end() called before the next message of the client is read */
+static void
+slr_register_message_end(void)
+{
+	MemoryContextCallback *slr_cb;
+
+	if (MessageContext == NULL || slr_message_cb)
+		return;
+
+	slr_cb = MemoryContextAlloc(MessageContext, sizeof(MemoryContextCallback));
+	slr_cb->arg = NULL;
+	slr_cb->func = slr_message_end;
+	MemoryContextRegisterResetCallback(MessageContext, slr_cb);
+	slr_message_cb = true;
+}
+
+/* Message memory context callback, no portal is running at this point */
+static void
+slr_message_end(void *arg)
+{
+	slr_message_cb = false;
+	slr_restore_resowner(NULL);
+	slr_chain_add_savepoint();
+}
+
+/*
+ * Called by slr_message_end() to create the initial savepoint of a
  * transaction started by COMMIT AND CHAIN or ROLLBACK AND CHAIN.  No portal is
  * running at this point, so there is no resource owner to save and restore.
  */
 static void
-slr_chain_add_savepoint(void *arg)
+slr_chain_add_savepoint(void)
 {
 	MemoryContext oldcontext = CurrentMemoryContext;
 
@@ -1163,42 +1205,6 @@ slr_forget_saved_owner(void *arg)
 }
 
 /*
- * Memory context callback used when the automatic savepoint has been released
- * without a new one being created (SET TRANSACTION).  PortalRun() has left
- * CurrentResourceOwner pointing to the resource owner of the released
- * savepoint: replace it with the one of the current transaction level.  It is
- * registered on two memory contexts, the first reset does the work.
- */
-static void
-slr_reset_resowner(void *arg)
-{
-	if (!slr_released_in_portal)
-		return;
-
-	slr_released_in_portal = false;
-
-	if (slr_enabled && slr_xact_opened && CurTransactionResourceOwner != NULL)
-	{
-		CurrentResourceOwner = CurTransactionResourceOwner;
-		elog(DEBUG1, "RSL: resource owner reset after savepoint release.");
-	}
-}
-
-static void
-slr_register_reset_resowner(MemoryContext context)
-{
-	MemoryContextCallback *slr_cb;
-
-	if (context == NULL)
-		return;
-
-	slr_cb = MemoryContextAlloc(context, sizeof(MemoryContextCallback));
-	slr_cb->arg = NULL;
-	slr_cb->func = slr_reset_resowner;
-	MemoryContextRegisterResetCallback(context, slr_cb);
-}
-
-/*
  * Automatic savepoints can only be used by a top level statement of a valid
  * transaction block.  PostgreSQL terminates the session with a FATAL error if a
  * savepoint is defined or released in any other state.
@@ -1232,10 +1238,8 @@ slr_save_resowner(void)
  * This function create a new savepoint.  However, adding a SAVEPOINT will
  * create a new resowner, and we can't let the new resowner at this point,
  * because following query execution will have to clear all entries associated
- * to the former resowner.  Therefore, we backup the new resowner, which will
- * be restored after the cleanup is done.  There's no hook available to do
- * that, so we rely on the current query context (PortalContext) cleanup
- * callback to do this.
+ * to the former resowner.  Therefore, the new resowner will be restored after
+ * the cleanup is done, see slr_register_restore().
  */
 void
 slr_add_savepoint(void)
@@ -1244,7 +1248,6 @@ slr_add_savepoint(void)
 
 	if (slr_savepoint_allowed())
 	{
-		MemoryContextCallback *slr_cb = NULL;
 		MemoryContext oldcontext = CurrentMemoryContext;
 
 		elog(DEBUG1, "RSL: adding savepoint %s.", slr_savepoint_name);
@@ -1294,13 +1297,7 @@ slr_add_savepoint(void)
 		 */
 		MemoryContextSwitchTo(oldcontext);
 
-		/*
-		 * Backup the new resowner, will be restore the end of execution on the
-		 * Portal memory context callback
-		 */
-		newresowner = CurrentResourceOwner;
-
-		/* And restore the one we previously saved */
+		/* Put back the resowner we previously saved until the end */
 		if (oldresowner == NULL)
 			elog(ERROR, "Automatic savepoint internal error, no resource owner.");
 		if (slrPortalContext == NULL)
@@ -1309,15 +1306,9 @@ slr_add_savepoint(void)
 		CurrentResourceOwner = oldresowner;
 		oldresowner = NULL;
 
-		/*
-		 * Add the callback that will restore the new resowner when the cleanup
-		 * will be finished
-		 */
-		slr_cb = MemoryContextAlloc(slrPortalContext, sizeof(MemoryContextCallback));
-		slr_cb->arg = NULL;
-		slr_cb->func = (void *) slr_restore_resowner;
-		elog(DEBUG1, "RSL: add the callback that will restore the new resowner when the cleanup.");
-		MemoryContextRegisterResetCallback(slrPortalContext, slr_cb);
+		/* Restore the new resowner when the cleanup will be finished */
+		slr_log_pending = true;
+		slr_register_restore(slrPortalContext);
 		slrPortalContext = NULL;
 
 		slr_pending = true;
