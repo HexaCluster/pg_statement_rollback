@@ -16,14 +16,16 @@
 #include "access/xact.h"
 #include "commands/portalcmds.h"
 #include "executor/executor.h"
+#include "nodes/makefuncs.h"
 #include "nodes/pg_list.h"
 #include "optimizer/planner.h"
 #include "tcop/pquery.h"
 #include "tcop/utility.h"
+#include "utils/builtins.h"
 #include "utils/elog.h"
 #include "utils/guc.h"
+#include "utils/snapmgr.h"
 #if PG_VERSION_NUM < 110000
-#include "nodes/makefuncs.h"
 #include "utils/memutils.h"
 #include "utils/portal.h"
 #endif
@@ -122,6 +124,7 @@ void    slr_add_savepoint(void);
 void    slr_release_savepoint(void);
 static bool slr_savepoint_allowed(void);
 static bool slr_savepoint_on_top(void);
+static bool slr_set_requires_release(VariableSetStmt *stmt);
 static void slr_forget_levels(int level);
 static void slr_push_level(int level);
 static void slr_define_savepoint(void);
@@ -402,12 +405,7 @@ slr_ProcessUtility(SLR_PROCESSUTILITY_PROTO)
 		 * automatic savepoint: a ROLLBACK TO it, or its release by the client,
 		 * would silently bring the transaction back to READ WRITE.
 		 */
-		if (setstmt->name != NULL &&
-			(strcmp(setstmt->name, "TRANSACTION") == 0 ||
-			 strcmp(setstmt->name, "TRANSACTION SNAPSHOT") == 0 ||
-			 pg_strcasecmp(setstmt->name, "transaction_isolation") == 0 ||
-			 pg_strcasecmp(setstmt->name, "transaction_read_only") == 0 ||
-			 pg_strcasecmp(setstmt->name, "transaction_deferrable") == 0))
+		if (slr_set_requires_release(setstmt))
 		{
 			ResourceOwner subxactowner = CurTransactionResourceOwner;
 			ResourceOwner portalowner = CurrentResourceOwner;
@@ -1389,6 +1387,135 @@ slr_push_level(int level)
 		slr_maxlevels = newmax;
 	}
 	slr_levels[slr_nlevels++] = level;
+}
+
+/* Value given to a SET command, NULL if there's none (DEFAULT or RESET) */
+static char *
+slr_set_value(Node *arg)
+{
+	VariableSetStmt *stmt;
+
+	if (arg == NULL)
+		return NULL;
+
+	stmt = makeNode(VariableSetStmt);
+	stmt->kind = VAR_SET_VALUE;
+	stmt->name = "transaction_isolation";
+	stmt->args = list_make1(arg);
+
+	return ExtractSetVariableArgs(stmt);
+}
+
+/*
+ * Must the automatic savepoint be released for this SET command to work?
+ *
+ * This is the case of the commands that change the characteristics of the
+ * transaction.  But once the savepoint is released and if the command fails
+ * there's nothing to go back to and the whole transaction is lost.  So keep it
+ * when the command will be refused by PostgreSQL in all cases: the isolation
+ * level, the deferrable mode and the snapshot can only be set before the first
+ * query of the transaction, and not inside a savepoint of the client.  Before
+ * that there's nothing to lose.
+ */
+static bool
+slr_set_requires_release(VariableSetStmt *stmt)
+{
+	List	   *items = NIL;
+	ListCell   *lc;
+	bool		too_late;
+	bool		result = false;
+
+	if (stmt->name == NULL)
+		return false;
+
+	/* There's a savepoint of the client below the automatic one */
+	too_late = (FirstSnapshotSet || GetCurrentTransactionNestLevel() > 2);
+
+	if (strcmp(stmt->name, "TRANSACTION SNAPSHOT") == 0)
+		return !too_late;
+
+	if (strcmp(stmt->name, "TRANSACTION") == 0)
+		items = stmt->args;
+	else if (pg_strcasecmp(stmt->name, "transaction_isolation") == 0 ||
+			 pg_strcasecmp(stmt->name, "transaction_read_only") == 0 ||
+			 pg_strcasecmp(stmt->name, "transaction_deferrable") == 0)
+	{
+		Node	   *arg = NULL;
+
+		/* several values are refused by PostgreSQL */
+		if (list_length(stmt->args) > 1)
+			return false;
+		if (stmt->args != NIL)
+			arg = (Node *) linitial(stmt->args);
+
+		items = list_make1(makeDefElem(pstrdup(stmt->name), arg
+#if PG_VERSION_NUM >= 100000
+									   , -1
+#endif
+									   ));
+	}
+
+	foreach(lc, items)
+	{
+		DefElem    *item = (DefElem *) lfirst(lc);
+		char	   *value = slr_set_value(item->arg);
+
+		if (pg_strcasecmp(item->defname, "transaction_isolation") == 0)
+		{
+			static const struct
+			{
+				const char *name;
+				int			level;
+			}			levels[] = {
+				{"serializable", XACT_SERIALIZABLE},
+				{"repeatable read", XACT_REPEATABLE_READ},
+				{"read committed", XACT_READ_COMMITTED},
+				{"read uncommitted", XACT_READ_UNCOMMITTED}
+			};
+			int			level = -1;
+			int			i;
+
+			if (value != NULL)
+			{
+				for (i = 0; i < lengthof(levels); i++)
+					if (pg_strcasecmp(value, levels[i].name) == 0)
+						level = levels[i].level;
+
+				/* invalid value */
+				if (level == -1)
+					return false;
+			}
+
+			/* Setting the current isolation level is always accepted */
+			if (level != XactIsoLevel)
+			{
+				if (too_late)
+					return false;
+				result = true;
+			}
+		}
+		else if (pg_strcasecmp(item->defname, "transaction_deferrable") == 0)
+		{
+			bool		deferrable;
+
+			if (too_late || (value != NULL && !parse_bool(value, &deferrable)))
+				return false;
+			result = true;
+		}
+		else if (pg_strcasecmp(item->defname, "transaction_read_only") == 0)
+		{
+			bool		readonly = false;
+
+			if (value != NULL && !parse_bool(value, &readonly))
+				return false;
+
+			/* READ ONLY must not be limited to the automatic savepoint */
+			if (readonly)
+				result = true;
+		}
+	}
+
+	return result;
 }
 
 /*
