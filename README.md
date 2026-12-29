@@ -138,6 +138,11 @@ You can disable this feature by setting this directive to off. For example
 if you are calling custom C functions that are writing directly into tables
 that are not detected as write statements.
 
+This also applies to the PostgreSQL functions written in C like the large
+object functions, for example `SELECT lo_from_bytea(0, 'data')`. With the
+default setting their writes are lost if the next statement fails and is
+rolled back to the automatic savepoint.
+
 
 ### [Use of the extension](#use-of-the-extension)
 
