@@ -92,7 +92,6 @@ static ExecutorRun_hook_type prev_ExecutorRun = NULL;
 static ExecutorEnd_hook_type prev_ExecutorEnd = NULL;
 static ExecutorFinish_hook_type prev_ExecutorFinish = NULL;
 static ProcessUtility_hook_type prev_ProcessUtility = NULL;
-static emit_log_hook_type prev_log_hook = NULL;
 
 /* Functions used with hooks */
 static void slr_ExecutorStart(QueryDesc *queryDesc, int eflags);
@@ -110,7 +109,6 @@ static void slr_ExecutorRun(QueryDesc *queryDesc, ScanDirection direction,
 static void slr_ExecutorFinish(QueryDesc *queryDesc);
 static void slr_ProcessUtility(SLR_PROCESSUTILITY_PROTO);
 static PlannedStmt* slr_planner(SLR_PLANNERHOOK_PROTO);
-static void disable_differed_slr(ErrorData *edata);
 
 /* Functions */
 void	_PG_init(void);
@@ -217,8 +215,6 @@ _PG_init(void)
 	ExecutorFinish_hook = slr_ExecutorFinish;
 	prev_ProcessUtility = ProcessUtility_hook;
 	ProcessUtility_hook = slr_ProcessUtility;
-	prev_log_hook = emit_log_hook;
-	emit_log_hook = disable_differed_slr;
 
 	/* Used to know when the transaction of a COMMIT AND CHAIN is terminated */
 	RegisterXactCallback(slr_xact_callback, NULL);
@@ -285,7 +281,6 @@ _PG_fini(void)
 	ExecutorFinish_hook = prev_ExecutorFinish;
 	ExecutorEnd_hook = prev_ExecutorEnd;
 	ProcessUtility_hook = prev_ProcessUtility;
-	emit_log_hook = prev_log_hook;
 	UnregisterXactCallback(slr_xact_callback, NULL);
 }
 
@@ -764,7 +759,7 @@ slr_ProcessUtility(SLR_PROCESSUTILITY_PROTO)
 			)
 	{
 		elog(DEBUG1, "RSL: ProcessUtility defer the savepoint, the statement has more queries.");
-		slr_defered_save_resowner = true;
+		slr_defer_savepoint();
 		return;
 	}
 
@@ -840,9 +835,11 @@ slr_ProcessUtility(SLR_PROCESSUTILITY_PROTO)
 	 * above, nothing must be done when the transaction is now READ ONLY: a
 	 * SET TRANSACTION READ ONLY run by a DO block is local to the automatic
 	 * savepoint's subtransaction, releasing it would silently bring the
-	 * transaction back to READ WRITE.
+	 * transaction back to READ WRITE.  Neither for a transaction command, a
+	 * ROLLBACK TO is not processed yet at this point.
 	 */
-	else if (slr_defered_save_resowner && !XactReadOnly)
+	else if (slr_defered_save_resowner && !XactReadOnly &&
+			!IsA(parsetree, TransactionStmt))
 	{
 		elog(DEBUG1, "RSL: ProcessUtility release and add savepoint (slr_nest_executor_level %d, slr_planner_done %d).",
 				slr_nest_executor_level, slr_planner_done);
@@ -936,7 +933,7 @@ slr_ExecutorStart(QueryDesc *queryDesc, int eflags)
 		)
 	{
 		elog(DEBUG1, "RSL: ExecutorStart enable slr_defered_save_resowner.");
-		slr_defered_save_resowner = true;
+		slr_defer_savepoint();
 	}
 }
 
@@ -1097,7 +1094,7 @@ slr_ExecutorEnd(QueryDesc *queryDesc)
 			 * query saves its own.
 			 */
 			elog(DEBUG1, "RSL: ExecutorEnd defer the savepoint, the statement has more queries.");
-			slr_defered_save_resowner = true;
+			slr_defer_savepoint();
 		}
 		else
 		{
@@ -1212,6 +1209,14 @@ static void
 slr_message_end(void *arg)
 {
 	slr_message_cb = false;
+
+	/*
+	 * Only set between two calls of the same hook, this is just to not keep
+	 * them if an error has been raised in the meantime.
+	 */
+	oldresowner = NULL;
+	slrPortalContext = NULL;
+
 	slr_restore_resowner(NULL);
 	slr_chain_add_savepoint();
 	slr_defered_savepoint();
@@ -1240,6 +1245,14 @@ slr_is_unnamed_portal(void)
 /*
  * Ask for a savepoint at the end of the statement, or before the next message
  * of the client is read at the latest.
+ *
+ * This is the only place where the flag is set, so that a request never outlives
+ * the message of the client.  When the statement fails the request must not be
+ * handled by the ROLLBACK TO that follows, in the middle of its own rollback:
+ * the rest of the message is always skipped after an error, and slr_message_end()
+ * drops the request because the transaction is aborted.  This doesn't depend on
+ * emit_log_hook, which is not called for the messages that are not sent to the
+ * server log, see log_min_messages.
  */
 static void
 slr_defer_savepoint(void)
@@ -1711,50 +1724,6 @@ slr_is_write_query(QueryDesc *queryDesc)
 	}
 
 	return false;
-}
-
-static void
-disable_differed_slr(ErrorData *edata)
-{
-	/* Do not ask for automatic savepoint if previous statement has an error */
-	if (edata->elevel >= ERROR)
-	{
-		slr_defered_save_resowner = false;
-
-		/*
-		 * If slr_save_resowner() ran for the statement that is now
-		 * erroring out (in ExecutorStart, or in ProcessUtility before
-		 * executing the utility command), the matching slr_add_savepoint()
-		 * that would normally consume and clear oldresowner/slrPortalContext
-		 * never gets to run: the executor/utility call never reaches its
-		 * normal completion path on error, it just unwinds via PG_CATCH.
-		 *
-		 * The (sub)transaction state those variables refer to is about to
-		 * be torn down by the error abort machinery, so they must not
-		 * survive past this point:
-		 *
-		 * - oldresowner: if left set, the next slr_save_resowner() call
-		 *   (for the next statement) trips
-		 *   Assert(oldresowner == NULL) on a --enable-cassert build, and
-		 *   crashes the backend.
-		 *
-		 * - slrPortalContext: if left set, it may point at a portal
-		 *   context already destroyed by the abort, and a later
-		 *   slr_add_savepoint() would allocate into it / register a reset
-		 *   callback on freed memory.
-		 *
-		 * CurrentResourceOwner itself was never modified by
-		 * slr_save_resowner() (it only reads it), so there is nothing to
-		 * restore here -- simply forgetting the stashed values is
-		 * sufficient and correct.
-		 */
-		oldresowner = NULL;
-		slrPortalContext = NULL;
-	}
-
-	/* Continue chain to previous hook */
-	if (prev_log_hook)
-		(*prev_log_hook) (edata);
 }
 
 #if PG_VERSION_NUM >= 160000
