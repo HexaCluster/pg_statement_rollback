@@ -273,4 +273,5 @@ This extension is free software distributed under the PostgreSQL
 License.
 
     Copyright (c) 2020-2024 LzLabs, GmbH
+    Copyright (c) 2024-2026 HexaCluster Corp.
 

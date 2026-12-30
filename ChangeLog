@@ -1,3 +1,81 @@
+Version 1.7 - Dec 29 2026
+
+This release fixes several ways for an unprivileged user to crash the
+server, and cases where the changes done by successful statements were
+silently lost after a ROLLBACK TO the automatic savepoint. Everyone
+should upgrade.
+
+Crash and errors that terminate the session:
+
+  - Fix a crash when SET TRANSACTION is executed by a DO block or a
+    function. Only version 1.6 is concerned. (#20)
+    [Author: Avinash Vallarapu]
+  - Fix a crash, or a function partially executed, when the savepoint was
+    replaced by a query executed in a function that is not called from
+    the execution of a query: partition pruning, function call message of
+    the protocol, constraint of a domain on a parameter.
+    [Author: Gilles Darold]
+  - Fix use of a freed resource owner after a SET TRANSACTION, this was
+    breaking pg_dump when the extension is preloaded. Only version 1.6 is
+    concerned. (#23) [Author: Avinash Vallarapu]
+  - Fix use of a freed resource owner when a portal is kept open after its
+    execution. [Author: Gilles Darold]
+  - Fix FATAL errors when a savepoint was handled outside of a valid
+    transaction block, or after an error not sent to the log.
+    (#34) [Author: Gilles Darold]
+  - Fix three crashes with PostgreSQL compiled with --enable-cassert, the
+    limitation described in the README is gone. [Author: Devrim Gunduz]
+  - Do not handle the savepoint for a utility command executed by an SQL
+    function. (#17) [Author: Avinash Vallarapu]
+  - Fix error "no resource owner" when a suspended portal is closed after
+    the execution of other statements, for example when a driver uses a
+    fetch size. (#12) [Author: Avinash Vallarapu]
+
+Loss of successful changes, or of the possibility to continue:
+
+  - Fix automatic savepoints no longer created in the session after an
+    error raised by the planner. (#10) [Author: Avinash Vallarapu]
+  - Fix loss of the writes done by a function called in a SELECT with the
+    extended protocol when the next statement can not be parsed.
+    [Author: Gilles Darold]
+  - Fix the use of client savepoints together with the automatic one:
+    changes lost after a RELEASE, client savepoint lost after a ROLLBACK
+    TO, subtransactions never closed. (#11)
+    [Authors: Avinash Vallarapu, Gilles Darold]
+  - Fix error on the next write after a RELEASE of the automatic savepoint
+    by the client. (#18) [Author: Avinash Vallarapu]
+  - Take a savepoint after a SELECT calling a function that executes a
+    utility command. (#15) [Author: Avinash Vallarapu]
+  - Detect the writes done directly by functions written in C, like the
+    large object functions, including when they are called with a function
+    call message of the protocol. [Author: Gilles Darold]
+  - Take the savepoint at the end of a statement rewritten by a rule. (#13)
+    [Author: Avinash Vallarapu]
+  - Create the savepoint in the transaction started by COMMIT or ROLLBACK
+    AND CHAIN. (#14) [Authors: Avinash Vallarapu, Gilles Darold]
+  - Protect the writes done before a transaction becomes READ ONLY. (#36)
+    [Author: Gilles Darold]
+  - Keep a transaction READ ONLY when this is set by a nested command or
+    with SET transaction_read_only. [Author: Gilles Darold]
+  - Keep the savepoint when a SET TRANSACTION can not succeed. (#35)
+    [Author: Gilles Darold]
+  - Fix savepoints no longer created after a COMMIT PREPARED or ROLLBACK
+    PREPARED that has failed. [Author: Gilles Darold]
+
+Other changes:
+
+  - Allow SET transaction_isolation and transaction_deferrable at start of
+    a transaction. [Author: Gilles Darold]
+  - Do not create a savepoint after a SELECT on a partitioned table with
+    PostgreSQL 16 and later. (#16) [Author: Avinash Vallarapu]
+  - Fix the names in the control file and remove the build dependency on
+    libpq. (#19) [Author: Avinash Vallarapu]
+  - Document how to export a snapshot. (#37) [Author: Avinash Vallarapu]
+  - Simplify the code and add regression tests. [Authors: Avinash
+    Vallarapu, Gilles Darold]
+
+Thanks to Avinash Vallarapu for the reports of the numbered issues.
+
 Version 1.6 - Jul 09 2026
 
   - Add CI workflow. [Author: Gilles Darold]
